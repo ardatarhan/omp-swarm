@@ -225,15 +225,18 @@ test("subscribers see committed live changes without journal payloads, never rep
 const entry = (data: BoardEvent, customType = "omp-swarm.v1") => ({ type: "custom", customType, data });
 
 test("an outgoing worker cannot append after navigation, even before session_tree arrives", () => {
-  let session = "left", leaf = "worker";
+  let session = "left", leaf = "worker", file = "left.jsonl";
   const parents: Record<string, string> = { worker: "root", assistant: "worker", sibling: "root" };
   const persisted: unknown[] = [];
   const writer = branchWriter({
-    getSessionId: () => session, getLeafId: () => leaf,
+    getSessionId: () => session, getLeafId: () => leaf, getSessionFile: () => file,
     getEntry(id) { return { parentId: parents[id] ?? null }; },
   }, event => persisted.push(event));
   leaf = "assistant";
   writer({ type: "title", title: "same path" });
+  file = "right.jsonl";
+  writer({ type: "title", title: "file changed before leaf" });
+  file = "left.jsonl";
   leaf = "sibling";
   writer({ type: "title", title: "private on wrong branch" });
   session = "right";

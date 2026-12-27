@@ -42,16 +42,17 @@ function replayable(event: BoardEvent, nextPost: number): boolean {
   }
 }
 
-type Branch = Pick<ExtensionContext["sessionManager"], "getSessionId" | "getLeafId"> & {
+type Branch = Pick<ExtensionContext["sessionManager"], "getSessionFile" | "getSessionId" | "getLeafId"> & {
   getEntry(id: string): { parentId: string | null } | undefined;
 };
 
 /** OMP can await work between moving the session leaf and emitting its after-hook. */
 export function branchWriter(manager: Branch, write: Board["save"]): Board["save"] {
   const session = manager.getSessionId();
+  const file = manager.getSessionFile();
   let anchor = manager.getLeafId();
   return event => {
-    if (manager.getSessionId() !== session) return;
+    if (manager.getSessionFile() !== file || manager.getSessionId() !== session) return;
     let cursor = manager.getLeafId();
     while (cursor !== anchor) {
       if (!cursor) return;
