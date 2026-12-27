@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import type { CustomTool } from '@oh-my-pi/pi-coding-agent';
-import { existsSync } from 'node:fs';
 import { link, mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -40,8 +39,7 @@ test('R2: existing aliases, future children and filesystem case agree without cl
   expect(conflict([src], [await canonical(root, 'src2')])).toBe(false);
   expect(conflict([], [src])).toBe(true);
   expect(conflict([file], [])).toBe(true);
-  const insensitive = existsSync(join(root, 'SRC'));
-  expect(await canonical(root, 'src/Future') === await canonical(root, 'SRC/future')).toBe(insensitive);
+  expect(await canonical(root, 'src/Future')).toBe(await canonical(root, 'SRC/future'));
 });
 
 test('ownership rejects dangling ancestors, files as parents, traversal and external paths', async () => {
@@ -57,11 +55,27 @@ test('ownership cannot split an inode across names, including through an alias',
   }
 });
 
-test('non-ASCII child spellings follow the lookup rules of their own directory', async () => {
+test('Unicode-equivalent names share a conservative key regardless of current children', async () => {
   await writeFile(join(root, 'src', 'Ö'), 'occupied');
-  const upper = await canonical(root, 'src/Ö');
-  const lower = await canonical(root, 'src/ö');
-  expect(conflict([upper], [lower])).toBe(existsSync(join(root, 'src', 'ö')));
+  expect(await canonical(root, 'src/Ö')).toBe(await canonical(root, 'src/o\u0308'));
+  expect(await canonical(root, 'src/WEIẞ.TS')).toBe(await canonical(root, 'src/weiss.ts'));
+});
+
+test('creating a missing ancestor does not let a second writer bypass the held reservation', async () => {
+  const claims = new Claims();
+  const { signal } = new AbortController();
+  const before = await canonical(root, 'src/new/New.TS');
+  const release = await claims.acquire([before], signal);
+  await mkdir(join(root, 'src', 'new'));
+  const during = await canonical(root, 'src/new/New.TS');
+  expect(during).toBe(before);
+  let granted = false;
+  const waiting = claims.acquire([during], signal).then(unlock => { granted = true; return unlock; });
+  await writeFile(join(root, 'src', 'new', 'New.TS'), 'created');
+  expect(await canonical(root, 'alias/new/New.TS')).toBe(before);
+  expect(granted).toBe(false);
+  release();
+  (await waiting)();
 });
 
 test('claiming future children in a directory with no probeable names errs on the side of conflict', async () => {

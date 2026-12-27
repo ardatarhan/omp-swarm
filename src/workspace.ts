@@ -200,9 +200,13 @@ async function seedGit(root: string, dest: string) {
     if (!stat) continue;
     if (await realpath(dirname(path)) !== dirname(path)) throw new Error(`Unsafe symlink in ${file}`);
     if (stat.isDirectory()) {
-      // Git lists a populated gitlink or embedded repository as one opaque
-      // directory. Its children (including local edits) aren't in ls-files.
-      if ((await readdir(path)).length) throw new Error(`Cannot safely copy populated Git directory: ${file}`);
+      // An untracked repository is listed with a trailing slash; a submodule
+      // has gitlink mode. A normal tracked file replaced by a directory is
+      // instead a deletion: ls-files lists its untracked children separately.
+      const opaque = file.endsWith("/") || /(?:^|\0)160000 /.test(
+        await git(root, "--literal-pathspecs", "ls-files", "--stage", "-z", "--", file),
+      );
+      if (opaque && (await readdir(path)).length) throw new Error(`Cannot safely copy populated Git directory: ${file}`);
       continue;
     }
     const target = join(dest, file);

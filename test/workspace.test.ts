@@ -92,6 +92,21 @@ test("unmerged commits keep the worktree; after integration a nested copy can be
   expect((await removeCopy(cwd, scope))?.removed).toBe(true);
 });
 
+test("replacing a tracked file with a directory preserves the deletion and its untracked child", async () => {
+  const src = await repo();
+  const path = join(src, "remove");
+  await rm(path);
+  await mkdir(path);
+  await writeFile(join(path, "child"), "local work");
+  const index = await readFile(join(src, ".git/index"));
+  const { cwd } = await copy(src);
+  expect(git(cwd, "show", ":remove")).toBe("delete me");
+  expect(git(cwd, "status", "--porcelain", "--untracked-files=all")).toBe(" D remove\n?? remove/child\n");
+  expect(await readFile(join(cwd, "remove/child"), "utf8")).toBe("local work");
+  expect((await removeCopy(cwd, scope))?.removed).toBe(false);
+  expect(await readFile(join(src, ".git/index"))).toEqual(index);
+});
+
 test("untracked nested repositories cannot silently disappear from a copy", async () => {
   const src = await repo();
   const nested = join(src, "embedded");
