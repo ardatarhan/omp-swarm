@@ -50,6 +50,29 @@ test('ownership rejects dangling ancestors, files as parents, traversal and exte
   }
 });
 
+test('ownership cannot split an inode across names, including through an alias', async () => {
+  await link(join(root, 'src', 'a.ts'), join(root, 'src2', 'other.ts'));
+  for (const path of ['src/a.ts', 'alias/a.ts', 'src2/other.ts']) {
+    await expect(canonical(root, path)).rejects.toThrow();
+  }
+});
+
+test('non-ASCII child spellings follow the lookup rules of their own directory', async () => {
+  await writeFile(join(root, 'src', 'Ö'), 'occupied');
+  const upper = await canonical(root, 'src/Ö');
+  const lower = await canonical(root, 'src/ö');
+  expect(conflict([upper], [lower])).toBe(existsSync(join(root, 'src', 'ö')));
+});
+
+test('claiming future children in a directory with no probeable names errs on the side of conflict', async () => {
+  await mkdir(join(root, 'src', '123'));
+  const upper = await canonical(root, 'src/123/New.TS');
+  const lower = await canonical(root, 'alias/123/new.ts');
+  expect(conflict([upper], [lower])).toBe(true);
+  await writeFile(join(root, 'src', '123', 'New.TS'), 'occupied');
+  expect(conflict([upper], [await canonical(root, 'src/123/New.TS')])).toBe(true);
+});
+
 test('R2: multi-path waits reserve their place while independent writers pass', async () => {
   const claims = new Claims();
   const { signal } = new AbortController();
@@ -96,6 +119,21 @@ test('cancelling a waiting unknown claim immediately unblocks later names; activ
   expect(exclusive).toBe(false);
   release();
   (await pending)();
+});
+
+test('a shared cancellation cannot promote a sibling waiter while dispatching abort listeners', async () => {
+  const claims = new Claims();
+  const active = new AbortController();
+  const shared = new AbortController();
+  const release = await claims.acquire(['/a'], active.signal);
+  const queued = [claims.acquire([], shared.signal), claims.acquire(['/b'], shared.signal)];
+  const reason = new Error('batch cancelled');
+  shared.abort(reason);
+  expect(await Promise.allSettled(queued)).toEqual([
+    { status: 'rejected', reason }, { status: 'rejected', reason },
+  ]);
+  (await claims.acquire(['/b'], active.signal))();
+  release();
 });
 
 function worker() {
@@ -159,6 +197,17 @@ test('later symlink substitutions do not extend skill or project access', async 
   await rename(root, root + '.old');
   await symlink(join(dir, 'project-extra'), root);
   await expect(call('read', { path: 'secret.md' })).rejects.toThrow();
+});
+
+test('implicit line caps signal missing data without marking explicit slices or exact EOF partial', async () => {
+  const call = worker();
+  await writeFile(join(root, 'many'), 'x\n'.repeat(1000) + 'last\n');
+  const first = await call('read', { path: 'many' });
+  expect(first).toContain('[truncated]');
+  expect(first).not.toContain('last');
+  expect(await call('read', { path: 'many', offset: 1001 })).toBe('last');
+  expect(await call('read', { path: 'many', limit: 2 })).toBe('x\nx');
+  expect(await call('read', { path: 'many', offset: 2 })).toBe('x\n'.repeat(999) + 'last');
 });
 
 test('inspectors bound long results, reject unsafe parameters and honor cancellation', async () => {

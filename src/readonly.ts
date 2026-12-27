@@ -169,7 +169,7 @@ export function readOnlyTools(root: string, skillFiles: string[], names: string[
         const row = text.slice(pos, end === -1 ? text.length : end).replace(/\r$/, '');
         if (name === 'read') {
           if (line >= offset && !output.add(row)) break files;
-          if (line === offset + limit - 1) break files;
+          if (args.limit !== undefined && line === offset + limit - 1) break files;
         } else if ((args.case === false ? row.toLowerCase() : row).includes(needle)) {
           if (!output.add(`${display}:${line}:${row}`)) break files;
         }
