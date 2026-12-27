@@ -7,6 +7,9 @@ const quota = /usage.?limit|allowance|out of budget|billing|available balance|"c
 const throttled = /\b(?:429|529)\b|rate.?limit|too many requests|overloaded|throttl|\bbusy\b|at capacity|high demand|resource.?exhausted/i;
 const transient = /\b(?:408|500|502|503|504|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ECONNREFUSED)\b|fetch failed|connection (?:reset|closed)|timed? ?out|service unavailable/i;
 
+// TurnRecovery's own "exhausted" would otherwise be read as a provider quota signal.
+const retryEnvelope = /^Retry budget exhausted after \d+ (?:retry|retries): /;
+
 /** OMP distinguishes long-lived quota exhaustion from concurrency and rolling-window quotas. */
 function providerLimit(errorMessage: string): LimitKind | undefined {
   if (/client_attestation_denied/i.test(errorMessage)) return 'refused';
@@ -19,11 +22,12 @@ function providerLimit(errorMessage: string): LimitKind | undefined {
 
 /** A transport failure can justify fallback after SDK retries, but never a shared provider hold. */
 export function limitKind(errorMessage: string): LimitKind | undefined {
-  return providerLimit(errorMessage) ?? (transient.test(errorMessage) ? 'busy' : undefined);
+  const cause = errorMessage.replace(retryEnvelope, '');
+  return providerLimit(cause) ?? (transient.test(cause) ? 'busy' : undefined);
 }
 
 export function isThrottled(errorMessage: string): boolean {
-  return providerLimit(errorMessage) === 'busy';
+  return providerLimit(errorMessage.replace(retryEnvelope, '')) === 'busy';
 }
 
 /** Accept an OMP auto_retry_start event or the timing fields of an HTTP failure. */

@@ -29,6 +29,21 @@ test('distinguishes transient errors, provider throttles, quota and malformed re
   }
 });
 
+test('an exhausted OMP retry budget is not an exhausted model quota', () => {
+  let time = 0;
+  const limits = new Limits(() => time);
+  const network = 'Retry budget exhausted after 2 retries: fetch failed';
+  const decision = limits.recover('a/one', ['b/two'], () => true, network);
+  expect(decision.kind).toBe('busy');
+  expect(decision.next).toBe('b/two');
+  expect(isThrottled(network)).toBe(false);
+  time = 5 * 60_000;
+  expect(limits.exhausted('a/one')).toBeUndefined();
+  expect(isThrottled('Retry budget exhausted after 1 retry: 429')).toBe(true);
+  expect(limitKind('Retry budget exhausted after 1 retry: 400 bad schema')).toBeUndefined();
+  expect(limitKind('Retry budget exhausted after 2 retries: quota exhausted')).toBe('quota');
+});
+
 test('account credit walls switch models; concurrent request quotas only throttle', () => {
   const credit = 'Your credit balance is too low to access the Anthropic API.';
   const concurrent = 'Online prediction concurrent requests quota exceeded';
