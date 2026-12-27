@@ -204,6 +204,11 @@ export class Board {
 
   private commit(event: BoardEvent) {
     this.save(event);
+    this.refresh();
+  }
+
+  /** Invalidate time-dependent views without adding a journal entry. */
+  refresh() {
     for (const notify of this.listeners) notify();
   }
 

@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Board, type Member } from '../src/board.ts';
 import { checkStall, createMonitor, createNarrator, publishOverview } from '../src/observers.ts';
-import { buildOverview, overviewDir, overviewWorkers, readFrame, setPlan, writeOverview } from '../src/overview.ts';
+import { buildOverview, nextStaleAt, overviewDir, overviewWorkers, readFrame, setPlan, writeOverview } from '../src/overview.ts';
 
 const roots: string[] = [];
 function temp() {
@@ -208,15 +208,19 @@ test('a plan must cover assigned workers, once per task list and once across one
 test('staleness uses public activity and stops after completion; a new run supersedes an old stage', () => {
   const board = team('dev');
   board.post('dev', 'Started', 'working').post.time = 2;
+  expect(nextStaleAt(board, 2)).toBe(180_002);
+  expect(nextStaleAt(board, 180_002)).toBe(Infinity);
   const snapshot = () => buildOverview(board, { now: 102, staleMs: 100 }).view;
   expect(snapshot().workstreams[0].stale).toBe(true);
   expect(snapshot().attention[0].kind).toBe('stuck');
   board.record({ type: 'complete' });
   expect(snapshot().completed).toBe(true);
   expect(snapshot().attention).toEqual([]);
+  expect(nextStaleAt(board, 2)).toBe(Infinity);
   expect(snapshot().workstreams[0].state).toBe('active');
   board.record({ type: 'resume' });
   board.post('dev', 'Reported', 'done').post.time = 100;
+  expect(nextStaleAt(board, 100)).toBe(Infinity);
   expect(snapshot().workstreams[0].state).toBe('done');
   board.update({ ...member('dev'), started: 101, state: 'working' });
   expect(snapshot().workstreams[0].state).toBe('active');

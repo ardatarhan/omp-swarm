@@ -209,11 +209,30 @@ function attentionFor(w: Workstream, turkish: boolean): Attention | undefined {
   };
 }
 
+const staleMs = 180_000;
+
+function lastActivity(m: Member, state: Workstream["state"], progress?: Progress) {
+  if (state !== "active" && state !== "queued") return Infinity;
+  return Math.max(m.started, (progress?.latest ?? progress?.assignment)?.time ?? 0);
+}
+
+export function nextStaleAt(board: Board, now = Date.now()): number {
+  if (board.done || board.completed) return Infinity;
+  const { workers, facts } = currentProgress(board);
+  let next = Infinity;
+  for (const m of workers) {
+    const progress = facts.get(m.name);
+    const at = lastActivity(m, stateOf(m, progress?.report), progress) + staleMs;
+    if (at > now && at < next) next = at;
+  }
+  return next;
+}
+
 function workstream(m: Member, title: string, staleBefore: number, turkish: boolean, progress: Progress = {}): Workstream {
   const { report, latest, assignment } = progress;
   const state = stateOf(m, report);
   const last = latest ?? assignment;
-  const stale = (state === "active" || state === "queued") && Math.max(m.started, last?.time ?? 0) <= staleBefore;
+  const stale = lastActivity(m, state, progress) <= staleBefore;
   const actionable = state === "blocked" || state === "review" || state === "failed";
   const evidence = actionable ? report : latest;
   const refs: Ref[] = [{ member: m.name }];
@@ -251,7 +270,7 @@ export function buildOverview(board: Board, options: Options = {}): Overview {
   const turkish = isTurkish(board.goal);
   const progress = currentProgress(board);
   const plan = projectPlan(board, progress);
-  const staleBefore = board.completed || board.done ? -Infinity : now - (options.staleMs ?? 180_000);
+  const staleBefore = board.completed || board.done ? -Infinity : now - (options.staleMs ?? staleMs);
   const workstreams = progress.workers.map((m) => workstream(m, plan.tasks[m.name], staleBefore, turkish, progress.facts.get(m.name)));
   const { attention, threads } = groupProgress(plan, workstreams, turkish);
   const seq = board.posts.at(-1)?.id ?? 0;
