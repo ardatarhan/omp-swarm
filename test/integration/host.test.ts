@@ -20,6 +20,8 @@ test('Agent Hub steers, wakes the same restricted worker, then aborts its live s
 
   await omp.until('tool result', () => omp.requests.length >= 2);
   expect(omp.requests[0].model).toBe('fixture-worker');
+  expect(JSON.stringify(omp.requests[0].messages)).toContain('@../private-note.txt');
+  expect(JSON.stringify(omp.requests[0].messages)).not.toContain('outside-project-never-attach');
   expect(omp.requests[0].tools.map(t => t.function.name)).toEqual(['read_board']);
   expect(omp.requests[1].messages).toContainEqual(expect.objectContaining({ role: 'tool', content: expect.stringContaining('board-data') }));
   omp.send('\x1ba');
@@ -58,4 +60,41 @@ test('Agent Hub steers, wakes the same restricted worker, then aborts its live s
   expect(parent).not.toContain('wake-now');
   expect(parent).not.toContain('board-private');
   expect(workerTurns).toBe(3);
+}, 20000);
+
+test('public asides stay literal and cancellation drops the queued turn', async () => {
+  const first = Promise.withResolvers<void>();
+  let cancelled = false;
+  const workers: string[] = [];
+  await using omp = await launchOmp([join(import.meta.dir, 'probe.ts')], async (request, _, signal) => {
+    if (request.model === 'fixture-parent') return { text: 'Acknowledged.' };
+    workers.push(JSON.stringify(request.messages));
+    if (workers.length === 1) {
+      await first.promise;
+      return { tool: 'read_board', args: {} };
+    }
+    signal.addEventListener('abort', () => { cancelled = true; }, { once: true });
+    return { text: 'reading', hold: true };
+  });
+  await omp.until('initial worker turn', () => workers.length === 1);
+  await omp.screen(/fixture-parent/);
+  omp.send('/probe-aside Update @../private-note.txt\r');
+  await omp.event('queued:Update @../private-note.txt');
+  first.resolve();
+  await omp.until('worker processes aside', () => workers.length === 2);
+  expect(workers[1]).toContain('Update @../private-note.txt');
+  expect(workers[1]).not.toContain('outside-project-never-attach');
+  omp.send('/probe-aside must-not-restart\r');
+  await omp.event('queued:must-not-restart');
+  omp.send('\x1ba');
+  await omp.screen(/SwarmProbe/);
+  omp.send('x');
+  await omp.until('cancelled request', () => cancelled);
+  await omp.event('cancelled');
+  await omp.screen(/aborted/i);
+  omp.send('\x1b');
+  await omp.screen(/fixture-parent/);
+  omp.send('/probe-close\r');
+  await omp.event('closed');
+  expect(workers).toHaveLength(2);
 }, 20000);

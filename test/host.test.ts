@@ -1,6 +1,8 @@
 import { expect, test } from 'bun:test';
 import { Settings, z, type ExtensionAgentMessage, type ToolDefinition } from '@oh-my-pi/pi-coding-agent';
-import { allowed, hubMessage, restrictedTools } from '../src/host.ts';
+import { lookup } from '@oh-my-pi/pi-coding-agent/config/registry';
+import { resolveApproval, resolveApprovalFromContext } from '@oh-my-pi/pi-coding-agent/tools/approval';
+import { allowed, hubMessage, restrictedTools, retireWhenIdle, turnLimit, workerSettings } from '../src/host.ts';
 
 test('ana oturumdan kapalı araç rol ile açılmaz', () => {
   expect(allowed(['read', 'edit', 'task'], ['read', 'task'], false)).toEqual(['read']);
@@ -53,6 +55,68 @@ test('etkin araçlar her turda yeniden daralır', () => {
   expect(restrictedTools(request, settings).toolNames).toEqual(['edit', 'write']);
   active.delete('edit');
   expect(restrictedTools(request, settings).toolNames).toEqual(['write']);
+});
+
+test('son yazma izni kaldırılınca yerleşik okuma yerine yalnız kök korumalı okuma kalır', () => {
+  const reader: ToolDefinition = {
+    name: 'read', label: 'Salt okunur', description: 'Proje dosyası', parameters: z.object({}),
+    approval: 'read', async execute() { throw new Error('Çalıştırılmamalı'); },
+  };
+  const request = {tools: ['read', 'edit'], parentTools: ['read', 'edit'], readOnly: false};
+  const denied = Settings.isolated({'tools.approval': {edit: 'deny'}});
+  const open = Settings.isolated();
+  expect(restrictedTools(request, denied).toolNames).toEqual([]);
+  const guarded = {...request, guardedTools: [reader]};
+  expect(restrictedTools(guarded, denied).customTools).toEqual([reader]);
+  expect(restrictedTools(guarded, open).customTools).toEqual([]);
+  expect(restrictedTools({...guarded, parentTools: ['read']}, open).customTools).toEqual([reader]);
+});
+
+test('kopyadaki yolo veya açık izin, çağrı anındaki exec onayını atlayamaz', () => {
+  const parent = Settings.isolated({'tools.approvalMode': 'write', includeWorkspaceTree: true});
+  for (const grants of [{}, {read: 'allow'}]) {
+    const copy = Settings.isolated({
+      'tools.approvalMode': 'yolo', 'tools.approval': grants, includeWorkspaceTree: true,
+    });
+    const settings = workerSettings(parent, copy);
+    const {approvalMode, userPolicies} = resolveApprovalFromContext({settings});
+    const read = {name: 'read', approval: (args: unknown) => args === 'pdf-render' ? 'exec' as const : 'read' as const};
+    expect(resolveApproval(read, 'pdf-render', approvalMode, userPolicies).policy).toBe('prompt');
+    if (!('read' in grants)) expect(resolveApproval(read, 'plain', approvalMode, userPolicies).policy).toBe('allow');
+    expect(lookup('includeWorkspaceTree')?.get(settings)).toBe(false);
+  }
+  expect(lookup('includeWorkspaceTree')?.get(parent)).toBe(true);
+});
+
+test('pano araçları da ana oturum ve işçi yasaklarına uyar', () => {
+  const tool: ToolDefinition = {
+    name: 'read_board', label: 'Pano', description: 'Pano açıklaması',
+    parameters: z.object({}), approval: 'read',
+    async execute() { throw new Error('Çağrılmamalı'); },
+  };
+  const request = {tools: [], customTools: [tool, {...tool, name: 'post_to_board'}, {...tool, name: 'swarm_wait'}]};
+  const parent = Settings.isolated({'tools.approval': {read_board: 'deny'}});
+  const child = Settings.isolated({'tools.approval': {post_to_board: 'prompt'}});
+  const selected = restrictedTools(request, parent, child);
+  expect(selected.toolNames).toEqual(['swarm_wait']);
+  expect(selected.customTools.map(t => t.name)).toEqual(['swarm_wait']);
+});
+
+test('maliyet reddi ve zaman aşımı turu başarılı göstermez; kasıtlı bekleme korunur', () => {
+  const refusal = {spent: 3, cap: 2, message: 'cost cap'};
+  expect(turnLimit(undefined, refusal, undefined, false)?.message).toBe('cost cap');
+  expect(turnLimit(refusal, refusal, undefined, false)).toBeUndefined();
+  expect(turnLimit(undefined, undefined, 0, false)?.name).toBe('TimeoutError');
+  expect(turnLimit(undefined, undefined, 0, true)).toBeUndefined();
+});
+
+test('kayıt kapanırken kabul edilen Hub turu tamamlanmadan kayıt değişmez', async () => {
+  const events: string[] = [];
+  let settled = Promise.resolve();
+  const retiring = retireWhenIdle(() => settled, async () => { events.push('retired'); });
+  settled = Promise.resolve().then(() => { events.push('follow-up'); });
+  await retiring;
+  expect(events).toEqual(['follow-up', 'retired']);
 });
 
 const reply: Extract<ExtensionAgentMessage, {role: 'assistant'}> = {

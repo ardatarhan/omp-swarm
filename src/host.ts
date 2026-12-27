@@ -1,11 +1,12 @@
 import { resolve } from 'node:path';
 import {
-  AgentRegistry, createAgentSession, SessionManager, VERSION,
+  AGENT_KILL_LABEL, AgentRegistry, createAgentSession, SessionManager, VERSION,
   type AgentSession, type AgentSessionEvent, type ExtensionAgentMessage,
   type ExtensionAgentRunContext, type ExtensionAgentStarted, type ExtensionContext, type Settings,
 } from '@oh-my-pi/pi-coding-agent';
 import { approvalRestrictions, resolveApproval, resolveApprovalFromContext } from '@oh-my-pi/pi-coding-agent/tools/approval';
 import { lookup } from '@oh-my-pi/pi-coding-agent/config/registry';
+import { observer } from './board.ts';
 
 export type Options = NonNullable<Parameters<typeof createAgentSession>[0]>;
 type Assistant = Extract<ExtensionAgentMessage, {role: 'assistant'}>;
@@ -48,7 +49,8 @@ export interface Worker {
 }
 
 const reads = ['read', 'grep', 'find'];
-const builtin = [...reads, 'edit', 'write', 'bash'];
+const mutations = ['edit', 'write', 'bash'];
+const builtin = [...reads, ...mutations];
 const board = ['read_board', 'post_to_board', 'swarm_wait', 'checkpoint', 'read_overview', 'publish_overview', 'batch'];
 const publishes = ['post_to_board', 'publish_overview', 'checkpoint'];
 
@@ -57,12 +59,46 @@ export function allowed(requested: readonly string[], parent: readonly string[],
   return [...new Set(requested)].filter(name => safe.includes(name) && parent.includes(name));
 }
 
-function approved(settings: Settings, name: string) {
+const modes = ['always-ask-cached', 'always-ask', 'write', 'yolo'] as const;
+
+// Admission only decides which names are exposed. The SDK evaluates actual arguments
+// (a read can require exec) under the stricter mode and without copy-only grants.
+export function workerSettings(parent: Settings, scoped: Settings, cwd = parent.getCwd()) {
+  const source = resolveApprovalFromContext({settings: parent});
+  const target = resolveApprovalFromContext({settings: scoped});
+  const mode = modes[Math.min(modes.indexOf(source.approvalMode), modes.indexOf(target.approvalMode))];
+  const policies: Record<string, string> = {};
+  for (const name of [...builtin, ...board]) {
+    const tool = {name, approval: 'read' as const};
+    const from = resolveApproval(tool, {}, source.approvalMode, source.userPolicies);
+    const to = resolveApproval(tool, {}, target.approvalMode, target.userPolicies);
+    if (from.policy === 'deny' || to.policy === 'deny') policies[name] = 'deny';
+    else if (from.policy === 'prompt' || to.policy === 'prompt' ||
+      (to.source === 'user' && from.source !== 'user' && source.approvalMode !== 'yolo')) {
+      policies[name] = 'prompt';
+    }
+  }
+  const overrides: Record<string, unknown> = {
+    'tools.approvalMode': mode, 'tools.approval': policies, includeWorkspaceTree: false,
+    // Native checkpoint would force-enable rewind, even in a restricted session.
+    'checkpoint.enabled': false,
+  };
+  const folders = approvalRestrictions(parent, undefined)?.restrictedFolders;
+  if (folders) {
+    const inherited = folders.map(path => path.startsWith('~') ? path : resolve(cwd, path));
+    overrides['tools.restrictedFolders'] = [...new Set([
+      ...inherited, ...(approvalRestrictions(scoped, undefined)?.restrictedFolders ?? []),
+    ])];
+  }
+  return scoped.overlay(overrides, {derived: true});
+}
+
+function approved(settings: Settings, name: string, approval: 'read' | 'write' | 'exec') {
   const {approvalMode, userPolicies} = resolveApprovalFromContext({settings});
-  const approval = reads.includes(name) ? 'read' : name === 'bash' ? 'exec' : 'write';
   const decision = resolveApproval({name, approval}, {}, approvalMode, userPolicies);
   // File reads in cached mode need a target grant. No parent grant is transferable.
-  return decision.policy === 'allow' && !(approvalMode === 'always-ask-cached' && decision.source === 'mode');
+  return decision.policy === 'allow' &&
+    !(reads.includes(name) && approvalMode === 'always-ask-cached' && decision.source === 'mode');
 }
 
 // Do not trade one set of argument-dependent rules for a different set in a working copy.
@@ -76,15 +112,21 @@ function samePolicy(parent: Settings, settings: Settings, keys: string[]) {
 export function restrictedTools(options: ToolOptions, parent: Settings, settings = parent) {
   const active = typeof options.parentTools === 'function' ? options.parentTools() : options.parentTools ?? [];
   const readOnly = options.readOnly ?? true;
-  const customTools = (options.customTools ?? []).filter(tool => board.includes(tool.name));
-  const requested = allowed(options.tools, active, readOnly);
-  const sameInterceptor = !requested.length || samePolicy(parent, settings, ['toolInterceptor.enabled', 'toolInterceptor.rules']);
-  const toolNames = requested.filter(name => {
-    if (!sameInterceptor || !approved(parent, name) || !approved(settings, name)) return false;
+  const sameInterceptor = samePolicy(parent, settings, ['toolInterceptor.enabled', 'toolInterceptor.rules']);
+  const customTools = (options.customTools ?? []).filter(({name, approval}) => {
+    if (!board.includes(name) || !sameInterceptor) return false;
+    const tier = typeof approval === 'string' ? approval : typeof approval === 'object' ? approval.tier : 'exec';
+    return approved(parent, name, tier) && approved(settings, name, tier);
+  });
+  const approvedNames = allowed(options.tools, active, readOnly).filter(name => {
+    const tier = reads.includes(name) ? 'read' : name === 'bash' ? 'exec' : 'write';
+    if (!sameInterceptor || !approved(parent, name, tier) || !approved(settings, name, tier)) return false;
     if (name === 'bash' && !samePolicy(parent, settings, [
       'bash.patterns', 'bash.allowCompoundCommands', 'bash.gitGuard', 'bashInterceptor.enabled', 'bashInterceptor.patterns',
     ])) return false;
-    if (!readOnly) return true;
+    return true;
+  });
+  const toolNames = approvedNames.some(name => mutations.includes(name)) ? approvedNames : approvedNames.filter(name => {
     const guarded = options.guardedTools?.find(tool => tool.name === name);
     if (!guarded) return false;
     if (!guarded.approvalCacheTargets &&
@@ -128,6 +170,25 @@ function cancelled() {
   return new DOMException('İşçi turu iptal edildi.', 'AbortError');
 }
 
+export function turnLimit(previous: AgentSession['costCapRefusal'], current: AgentSession['costCapRefusal'],
+  deadline: number | undefined, parked: boolean) {
+  if (current && current !== previous) return new Error(current.message);
+  if (!parked && deadline !== undefined && Date.now() >= deadline) {
+    return new DOMException('İşçi turunun süresi doldu.', 'TimeoutError');
+  }
+}
+
+/** A Hub wake can replace the observed promise before its await resumes.
+ * Claim the handle synchronously after the last admitted turn, with no await gap. */
+export async function retireWhenIdle(latest: () => Promise<void>, detach: () => Promise<void>) {
+  let observed;
+  do {
+    observed = latest();
+    await observed;
+  } while (observed !== latest());
+  await detach();
+}
+
 export async function openWorker(ctx: ExtensionContext, options: WorkerOptions): Promise<Worker> {
   const reason = compatible(ctx);
   if (reason) throw new Error(reason);
@@ -136,16 +197,8 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
   if (!model) throw new Error('İşçi için model seçilmedi.');
   const parent = ctx.modelRegistry.mirrorInputs().settings!;
   const scoped = await (options.settings ?? parent).cloneForCwd(cwd);
-  const folders = approvalRestrictions(parent, undefined)?.restrictedFolders;
-  // Native checkpoint would force-enable rewind, even in a restricted session.
-  const overrides: Record<string, unknown> = {'checkpoint.enabled': false};
-  if (folders) {
-    const inherited = folders.map(path => path.startsWith('~') ? path : resolve(ctx.cwd, path));
-    overrides['tools.restrictedFolders'] = [...new Set([
-      ...inherited, ...(approvalRestrictions(scoped, undefined)?.restrictedFolders ?? []),
-    ])];
-  }
-  const settings = scoped.overlay(overrides, {derived: true});
+  const settings = workerSettings(parent, scoped, ctx.cwd);
+  const observing = observer(options.name);
   const {toolNames, customTools} = restrictedTools(options, parent, settings);
   const {session} = await createAgentSession({
     cwd, model, settings, modelRegistry: ctx.modelRegistry, authStorage: ctx.modelRegistry.authStorage,
@@ -155,8 +208,9 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
     toolNames, customTools, requireYieldTool: false, enableMCP: false, enableIrc: false, enableLsp: false,
     skipPythonPreflight: true, disableModelFallback: true, disableServerSideFallback: true,
     suppressAutoPrewalk: true, cacheWarming: 'off', waitShellJobs: true, strictJobScope: true,
-    appendSystemPrompt: options.brief, thinkingLevel: options.thinkingLevel, skills: options.skills ?? [],
-    noContextFiles: true, contextFiles: options.contextFiles, rules: [], promptTemplates: [], slashCommands: [],
+    ...(observing ? {systemPrompt: options.brief, skills: []}
+      : {appendSystemPrompt: options.brief, skills: options.skills ?? [], contextFiles: options.contextFiles}),
+    thinkingLevel: options.thinkingLevel, noContextFiles: true, rules: [], promptTemplates: [], slashCommands: [],
     deadline: options.deadline, costGate: options.costGate,
   });
 
@@ -165,6 +219,8 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
     if (enabled.some(name => !names.includes(name)) ||
         session.getActiveToolNames().some(name => !names.includes(name)) ||
         session.getMountedToolCommandNames().length ||
+        (!enabled.some(name => mutations.includes(name)) &&
+          enabled.some(name => reads.includes(name) && session.hasBuiltInTool(name))) ||
         customTools.some(tool => names.includes(tool.name) &&
           (!enabled.includes(tool.name) || session.hasBuiltInTool(tool.name)))) {
       throw new Error('OMP işçi araçlarını izin verilen listeyle sınırlayamadı.');
@@ -184,24 +240,37 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
   let hub: ExtensionAgentStarted | undefined;
   let active: ExtensionAgentRunContext | undefined;
   let direct: boolean | undefined;
+  let turnNames: string[] | undefined;
   let closing: Promise<void> | undefined;
   let settled = Promise.resolve();
   let queue = Promise.resolve();
   const removeGate = session.agent.addBeforeModelCall(() => {
-    if (options.shouldPark?.()) return {stop: true};
+    if (!active || active.signal.aborted || lifetime.signal.aborted || options.shouldPark?.()) return {stop: true};
   });
 
+  function currentTools() {
+    const current = restrictedTools(options, parent, settings);
+    return current.toolNames.filter(name => {
+      if (!toolNames.includes(name) || (direct && publishes.includes(name))) return false;
+      // The SDK's implementation for a name is fixed at session creation. A
+      // newly required root guard cannot be supplied by a native reader.
+      return !reads.includes(name) || !session.hasBuiltInTool(name) ||
+        !current.customTools.some(tool => tool.name === name);
+    });
+  }
+
   function permits(name: string) {
-    if (lifetime.signal.aborted || active?.signal.aborted || !toolNames.includes(name) ||
-        !session.getEnabledToolNames().includes(name)) return false;
-    if (direct && publishes.includes(name)) return false;
-    return restrictedTools(options, parent, settings).toolNames.includes(name);
+    if (lifetime.signal.aborted || active?.signal.aborted ||
+        !(turnNames ?? session.getEnabledToolNames()).includes(name)) return false;
+    return currentTools().includes(name);
   }
 
   async function aside(text: string) {
     if (lifetime.signal.aborted || active?.signal.aborted || direct !== false || !session.isStreaming || options.shouldPark?.()) {
       throw new Error('İşçi ortak iletiye hazır değil.');
     }
+    // Streaming + agent attribution goes straight to the literal aside queue. Idle
+    // sendUserMessage would instead run prompt() and auto-attach @file references.
     await session.sendUserMessage(text, {deliverAs: 'aside', attribution: 'agent'});
   }
 
@@ -211,7 +280,8 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
     let aborting: Promise<void> | undefined;
     let last: Assistant | undefined;
     let result = '';
-    const abort = () => { aborting = session.abort(); };
+    const previousRefusal = session.costCapRefusal;
+    const abort = () => { aborting = session.abort({reason: AGENT_KILL_LABEL}); };
     signal.addEventListener('abort', abort, {once: true});
     active = turn;
     direct = privateTurn;
@@ -233,26 +303,37 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
     try {
       if (signal.aborted) throw cancelled();
       turn.setActivity(privateTurn ? 'Özel tur' : 'Çalışıyor');
+      // Claims use the same ceiling as dispatch. Waiting for a claim may
+      // remove permissions, but must never add a previously unclaimed write.
+      const admitted = currentTools();
+      turnNames = admitted;
       release = await options.beforeTurn?.(privateTurn, signal);
-      const permitted = restrictedTools(options, parent, settings).toolNames.filter(name =>
-        toolNames.includes(name) && !(privateTurn && publishes.includes(name)));
+      const permitted = currentTools().filter(name => admitted.includes(name));
+      turnNames = permitted;
       const enabled = session.getEnabledToolNames();
       if (enabled.length !== permitted.length || enabled.some(name => !permitted.includes(name))) {
         await session.setActiveToolsByName(permitted, {modeSwitch: true});
       }
       checkTools(permitted);
       if (signal.aborted) throw cancelled();
+      const expired = turnLimit(previousRefusal, session.costCapRefusal, options.deadline, false);
+      if (expired) throw expired;
       if (text === undefined) {
         await session.agent.continue(signal);
       } else {
-        if (!privateTurn) turn.append({role: 'user', content: text, attribution: 'agent', timestamp: Date.now()});
-        await session.prompt(text, {
-          attribution: privateTurn ? 'user' : 'agent', userInitiated: privateTurn,
-          runCommands: false, expandPromptTemplates: false, throwOnDrop: true,
-        });
+        // Session.prompt expands @file even with templates and commands disabled.
+        // Submit an attributed, already-prepared message to the same SDK agent loop.
+        const message: ExtensionAgentMessage = {
+          role: 'user', content: text, attribution: privateTurn ? 'user' : 'agent', timestamp: Date.now(),
+        };
+        if (!privateTurn) turn.append(message);
+        await session.agent.prompt(message);
       }
       await session.waitForRunEnd();
-      if (signal.aborted || last?.stopReason === 'aborted') throw cancelled();
+      if (signal.aborted) throw cancelled();
+      const limit = turnLimit(previousRefusal, session.costCapRefusal, options.deadline, options.shouldPark?.() === true);
+      if (limit) throw limit;
+      if (last?.stopReason === 'aborted') throw cancelled();
       if (last?.stopReason === 'error') throw new Error(last.errorMessage || 'Model yanıtı başarısız.');
       return privateTurn ? 'Özel tur tamamlandı.' : result || 'Tur tamamlandı.';
     } catch (cause) {
@@ -264,6 +345,7 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
       unsubscribe();
       active = undefined;
       direct = undefined;
+      turnNames = undefined;
       try { await aborting; } finally { release?.(); }
     }
   }
@@ -285,9 +367,8 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
   }
 
   async function register(text: string | undefined, privateTurn: boolean) {
-    await settled;
     if (lifetime.signal.aborted) throw cancelled();
-    await detach();
+    await retireWhenIdle(() => settled, detach);
     if (lifetime.signal.aborted) throw cancelled();
     // startAgent registers the task synchronously with its job manager, not the model.
     let first!: Promise<string>;
@@ -301,6 +382,7 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
         return aside(message.text);
       },
       onFollowUp(message, turn) {
+        if (lifetime.signal.aborted || hub?.id !== turn.id) return Promise.reject(cancelled());
         return publish(start(turn, message.text, message.operator === true));
       },
     }, turn => {

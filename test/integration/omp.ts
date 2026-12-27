@@ -54,6 +54,7 @@ export async function launchOmp(extensions: string[], script: Script) {
   }
   try {
     await mkdir(cwd);
+    await writeFile(join(home, 'private-note.txt'), 'outside-project-never-attach');
     await mkdir(agent, { recursive: true });
     await writeFile(join(agent, 'models.yml'), JSON.stringify({ providers: { fixture: {
       api: 'openai-completions', baseUrl: `${server.url}v1`, apiKey: 'fixture-local-only',

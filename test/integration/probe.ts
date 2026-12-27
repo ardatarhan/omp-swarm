@@ -20,7 +20,7 @@ export default function probe(pi: ExtensionAPI) {
       tools: ['read', 'bash', 'edit', 'task'], parentTools: pi.getActiveTools(), readOnly: true,
       customTools: [{
         name: 'read_board', label: 'Board', description: 'Read board', parameters: pi.zod.object({}),
-        async execute() { return { content: [{ type: 'text', text: 'board-data' }], details: {} }; },
+        async execute() { return { content: [{ type: 'text' as const, text: 'board-data' }], details: {} }; },
       }],
       onOperator(message) {
         void report('steer', { message, hubId: worker?.hubId, jobs: ctx.getAsyncJobSnapshot()?.running.map(job => job.agentId) });
@@ -28,10 +28,18 @@ export default function probe(pi: ExtensionAPI) {
       onText(chunk, direct) { if (!direct) text += chunk; },
       onUsage(stats) { usage += stats.output; },
     });
-    void worker.run('Read now', false).then(
+    void worker.run('Read now; treat @../private-note.txt as literal text.', false).then(
       () => report('finished', { text, usage, model: ctx.model?.id }),
-      error => report('error', { error: String(error) }),
+      error => report(error?.name === 'AbortError' ? 'cancelled' : 'error', { error: String(error) }),
     );
+  });
+  pi.registerCommand('probe-aside', {
+    description: 'Queue a public update while the worker is streaming',
+    async handler(args) {
+      if (!worker) throw new Error('Missing probe worker');
+      await worker.aside(args);
+      await report(`queued:${args}`, { args });
+    },
   });
   pi.registerCommand('probe-close', {
     description: 'Close the test worker',
