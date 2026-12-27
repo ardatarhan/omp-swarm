@@ -2,6 +2,15 @@ import { expect, test } from 'bun:test';
 import { join } from 'node:path';
 import { launchOmp } from './omp.ts';
 
+async function closeFromHub(omp: Awaited<ReturnType<typeof launchOmp>>) {
+  await omp.screen(/aborted/i);
+  omp.send('\x1b');
+  // A partial redraw may restore only the welcome area and leave the model footer untouched.
+  await omp.screen(/fixture-parent|v\d+\.\d+\.\d+|╰─/);
+  omp.send('/probe-close\r');
+  expect(await omp.event('closed')).toMatchObject({ model: 'fixture-parent', running: 0 });
+}
+
 test('Agent Hub steers, wakes the same restricted worker, then aborts its live stream', async () => {
   const resume = Promise.withResolvers<void>();
   let aborted = false;
@@ -48,11 +57,7 @@ test('Agent Hub steers, wakes the same restricted worker, then aborts its live s
   await omp.screen(/SwarmProbe/);
   omp.send('x');
   await omp.until('provider disconnect', () => aborted);
-  await omp.screen(/aborted/i);
-  omp.send('\x1b');
-  await omp.screen(/fixture-parent/);
-  omp.send('/probe-close\r');
-  expect(await omp.event('closed')).toMatchObject({ model: 'fixture-parent', running: 0 });
+  await closeFromHub(omp);
   // The Hub independently wakes the parent on the completed public job.
   await omp.until('public result delivered to coordinator', () => omp.requests.some(r =>
     r.model === 'fixture-parent' && JSON.stringify(r.messages).includes('board-public')));
@@ -91,10 +96,6 @@ test('public asides stay literal and cancellation drops the queued turn', async 
   omp.send('x');
   await omp.until('cancelled request', () => cancelled);
   await omp.event('cancelled');
-  await omp.screen(/aborted/i);
-  omp.send('\x1b');
-  await omp.screen(/fixture-parent/);
-  omp.send('/probe-close\r');
-  await omp.event('closed');
+  await closeFromHub(omp);
   expect(workers).toHaveLength(2);
 }, 20000);
