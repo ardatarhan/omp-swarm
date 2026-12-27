@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { Settings, z, type ExtensionAgentMessage, type ToolDefinition } from '@oh-my-pi/pi-coding-agent';
 import { lookup } from '@oh-my-pi/pi-coding-agent/config/registry';
 import { resolveApproval, resolveApprovalFromContext } from '@oh-my-pi/pi-coding-agent/tools/approval';
-import { allowed, hubMessage, restrictedTools, retireWhenIdle, turnLimit, workerSettings } from '../src/host.ts';
+import { allowed, hubMessage, hubResult, restrictedTools, retireWhenIdle, turnLimit, workerSettings } from '../src/host.ts';
 
 test('ana oturumdan kapalı araç rol ile açılmaz', () => {
   expect(allowed(['read', 'edit', 'task'], ['read', 'task'], false)).toEqual(['read']);
@@ -108,6 +108,14 @@ test('maliyet reddi ve zaman aşımı turu başarılı göstermez; kasıtlı bek
   expect(turnLimit(refusal, refusal, undefined, false)).toBeUndefined();
   expect(turnLimit(undefined, undefined, 0, false)?.name).toBe('TimeoutError');
   expect(turnLimit(undefined, undefined, 0, true)).toBeUndefined();
+});
+
+test('sıradaki ileti için Hub ne boş sonuç ne de teslim onayı yayımlar', () => {
+  const status = hubResult('queued', 'gizli-42');
+  expect(status).toMatch(/sırada|sıraya/i);
+  expect(status).not.toMatch(/gizli-42|tamamlandı|teslim edildi|işlendi/i);
+  expect(hubResult('private', 'gizli-42')).not.toContain('gizli-42');
+  expect(hubResult('public', 'ortak sonuç')).toBe('ortak sonuç');
 });
 
 test('kayıt kapanırken kabul edilen Hub turu tamamlanmadan kayıt değişmez', async () => {

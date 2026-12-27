@@ -169,6 +169,12 @@ export function hubMessage(message: Assistant, direct: boolean): Assistant {
   return {role, api, provider, model, usage, stopReason, timestamp, content: text ? [{type: 'text', text}] : []};
 }
 
+/** OMP persists every completed job's result, including a handoff to the mailbox. */
+export function hubResult(state: 'queued' | 'private' | 'public', text = '') {
+  if (state === 'queued') return 'İleti sıraya alındı. İşlenmeyi bekliyor.';
+  return state === 'private' ? 'Özel tur tamamlandı.' : text || 'Tur tamamlandı.';
+}
+
 function cancelled() {
   return new DOMException('İşçi turu iptal edildi.', 'AbortError');
 }
@@ -311,7 +317,7 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
       const admitted = currentTools();
       turnNames = admitted;
       const admission = await options.beforeTurn?.(privateTurn, signal, followUp);
-      if (admission === 'queued') return '';
+      if (admission === 'queued') return hubResult(admission);
       release = admission;
       const permitted = currentTools().filter(name => admitted.includes(name));
       turnNames = permitted;
@@ -340,7 +346,7 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
       if (limit) throw limit;
       if (last?.stopReason === 'aborted') throw cancelled();
       if (last?.stopReason === 'error') throw new Error(last.errorMessage || 'Model yanıtı başarısız.');
-      return privateTurn ? 'Özel tur tamamlandı.' : result || 'Tur tamamlandı.';
+      return hubResult(privateTurn ? 'private' : 'public', result);
     } catch (cause) {
       const error = signal.aborted ? cancelled() : cause instanceof Error ? cause : new Error(String(cause));
       options.onError?.(error, privateTurn);
