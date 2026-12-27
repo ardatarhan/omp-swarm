@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="tr">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>omp-swarm · Tasarım önizlemesi</title>
+<title>omp-swarm · Design preview</title>
 <style>
 :root{--ink:#e4e9f1;--muted:#98a5b9;--line:#333e50;--amber:#ffca60;--cyan:#79d5ec;--mint:#6ed9b0;--rose:#f685b4;--blue:#83aaff;--purple:#b9a1fb;--orange:#f4a466;--mono:'SFMono-Regular',Menlo,Consolas,'Liberation Mono',monospace;--sans:Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}
 *{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(ellipse at 65% 0%,#18233777,transparent 66%),#080b11;color:var(--ink);font:14px/1.5 var(--sans);-webkit-font-smoothing:antialiased}button,input{font:inherit;color:inherit}button{cursor:pointer;border:0;background:none;padding:0;text-align:left}button:hover{color:white}button:focus-visible,input:focus-visible{outline:2px solid var(--cyan);outline-offset:3px}svg{vertical-align:middle;flex:none}h1,h2,h3,p{margin:0}b,strong{font-weight:650}[hidden]{display:none!important}code,kbd{font-family:var(--mono)}code{color:#bcd7ff}kbd{font-size:inherit;color:var(--cyan);font-weight:600}.muted{color:var(--muted)}.accent{color:var(--cyan)}.good{color:var(--mint)}.warn{color:var(--amber)}.blue{color:var(--blue)}.pink{color:var(--rose)}.avatar-name{color:var(--tone);font-weight:700}.dot{display:inline-block;width:7px;height:7px;background:currentColor;border-radius:50%;margin:0 7px 1px 0}.dim{opacity:.7}.label{font:600 11px/1.3 var(--mono);text-transform:uppercase;letter-spacing:.1em}
@@ -30,37 +30,37 @@
 <div class="shell">
   <header class="top">
     <div class="brand"><svg width="31" height="34" viewBox="0 0 32 36" fill="none" stroke="#ffca60" stroke-width="2.4" stroke-linejoin="round"><path d="M16 2 30 10v16l-14 8-14-8V10z"/><path d="m16 10 7 4v8l-7 4-7-4v-8z"/><path d="m2 10 7 4m14 0 7-4M16 26v8"/></svg><span>omp<b>-</b>swarm</span></div>
-    <nav class="nav" aria-label="Önizlemeler">
+    <nav class="nav" aria-label="Preview views">
       <button data-page="board" aria-pressed="true"><svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.5" y="2.5" width="15" height="13" rx="2.5"/><path d="m5 6 3 3-3 3m4 0h4"/></svg>Terminal</button>
       <button data-page="diff" aria-pressed="false"><svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M5 2h8v14H2V5zM5 11h5m-2-6v4M6 7h4m6-2v8"/></svg>Git diff</button>
-      <button data-page="web" aria-pressed="false"><svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.45"><rect x="1.5" y="2.5" width="15" height="13" rx="2.5"/><path d="M2 6.5h14M11 7v8"/></svg>Web paneli</button>
+      <button data-page="web" aria-pressed="false"><svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.45"><rect x="1.5" y="2.5" width="15" height="13" rx="2.5"/><path d="M2 6.5h14M11 7v8"/></svg>Web dashboard</button>
     </nav>
-    <div class="preview">Tasarım taslağı · Örnek veri</div>
+    <div class="preview">Design preview · Sample data</div>
   </header>
   <main class="frame">
     <div id="bar" class="bar"><div class="traffic" aria-hidden="true"><i></i><i></i><i></i></div><span id="cmd">/swarm board</span><span class="branch"><svg width="13" height="14" viewBox="0 0 13 15" stroke="currentColor" fill="none" stroke-width="1.4"><circle cx="3" cy="3" r="1.8"/><circle cx="3" cy="12" r="1.8"/><circle cx="10" cy="4.5" r="1.8"/><path d="M3 5v5M10 6Q10 9 3 9"/></svg>main</span></div>
-    <section id="board" class="term" aria-label="Swarm panosu">
-      <div class="title block"><div id="hero"></div><div><h1><span>Swarm board</span>Ödeme akışını yenile</h1><div class="meta">checkout-app · 5 üye · 7 mesaj · 04:18</div></div><button class="follow" id="follow" aria-pressed="true">[takip: açık]</button></div>
+    <section id="board" class="term" aria-label="Swarm board">
+      <div class="title block"><div id="hero"></div><div><h1><span>Swarm board</span>Improve checkout</h1><div class="meta">checkout-app · 5 members · 7 messages · 04:18</div></div><button class="follow" id="follow" aria-pressed="true">[follow: on]</button></div>
       <div class="block">
-        <div class="labelrow"><strong>Genel bakış</strong><span class="muted">1/3 tamamlandı</span><span class="warn">1 engel</span><span class="progress" aria-hidden="true"><i class="good"></i><i class="blue"></i><i class="warn"></i></span></div>
+        <div class="labelrow"><strong>Overview</strong><span class="muted">1/3 complete</span><span class="warn">1 blocker</span><span class="progress" aria-hidden="true"><i class="good"></i><i class="blue"></i><i class="warn"></i></span></div>
         <div id="stages"></div>
       </div>
-      <div class="block"><div class="labelrow"><strong>Ekip</strong><span class="muted">1 çalışıyor · 4 bekliyor</span></div><div class="team" id="team"></div></div>
-      <div class="block stream"><div class="labelrow"><strong class="accent">Mesajlar</strong><span class="muted" id="range"></span></div><div id="logs"></div></div>
+      <div class="block"><div class="labelrow"><strong>Team</strong><span class="muted">1 working · 4 waiting</span></div><div class="team" id="team"></div></div>
+      <div class="block stream"><div class="labelrow"><strong class="accent">Messages</strong><span class="muted" id="range"></span></div><div id="logs"></div></div>
       <div class="block message" id="message"></div>
-      <div class="keys"><button id="move"><kbd>↑↓</kbd>seç</button><button id="toggle"><kbd>enter</kbd>mesajı gizle</button><button id="owner"><kbd>o</kbd>ajanı aç</button><button id="filter"><kbd>p</kbd>filtrele</button><button id="track"><kbd>f</kbd>takip</button><button id="git" class="secondary"><kbd>d</kbd>diff</button></div>
+      <div class="keys"><button id="move"><kbd>↑↓</kbd>select</button><button id="toggle"><kbd>enter</kbd>hide message</button><button id="owner"><kbd>o</kbd>open agent</button><button id="filter"><kbd>p</kbd>filter</button><button id="track"><kbd>f</kbd>follow</button><button id="git" class="secondary"><kbd>d</kbd>diff</button></div>
     </section>
-    <section hidden id="detail" class="term detail" aria-label="Ajan ayrıntısı"></section>
-    <section hidden id="diff" class="term" aria-label="Git değişiklikleri"><div class="title block"><div><h1><span>Değişiklikler</span>checkout-app</h1><div class="meta">Çalışma dizini · Salt okunur</div></div><button class="back" data-page="board">← Pano</button></div><div class="files" id="files"></div><div id="patch"></div><div class="keys"><button id="prev"><kbd>←</kbd>önceki dosya</button><button id="next"><kbd>→</kbd>sonraki dosya</button><button data-page="board"><kbd>esc</kbd>panoya dön</button></div></section>
-    <section hidden id="web" class="web" aria-label="Salt okunur web paneli">
-      <div class="webhead"><svg width="23" height="25" viewBox="0 0 24 26" fill="none" stroke="#ffca60" stroke-width="2"><path d="m12 1 10 6v12l-10 6-10-6V7z"/><path d="m12 7 5 3v6l-5 3-5-3v-6z"/></svg><strong>Swarm</strong><span class="pill"><i class="dot"></i>1 aktif</span><span class="muted">127.0.0.1 · Salt okunur</span></div>
-      <div class="mission"><div class="missionline"><h1>Ödeme akışını yenile</h1><span class="count"><b>1/3</b> görev</span></div><p>Mobil ödeme formunu sadeleştir ve aynı siparişin iki kez ödenmesini engelle.</p></div>
+    <section hidden id="detail" class="term detail" aria-label="Agent details"></section>
+    <section hidden id="diff" class="term" aria-label="Git changes"><div class="title block"><div><h1><span>Changes</span>checkout-app</h1><div class="meta">Working tree · Read-only</div></div><button class="back" data-page="board">← Board</button></div><div class="files" id="files"></div><div id="patch"></div><div class="keys"><button id="prev"><kbd>←</kbd>previous file</button><button id="next"><kbd>→</kbd>next file</button><button data-page="board"><kbd>esc</kbd>back to board</button></div></section>
+    <section hidden id="web" class="web" aria-label="Read-only web dashboard">
+      <div class="webhead"><svg width="23" height="25" viewBox="0 0 24 26" fill="none" stroke="#ffca60" stroke-width="2"><path d="m12 1 10 6v12l-10 6-10-6V7z"/><path d="m12 7 5 3v6l-5 3-5-3v-6z"/></svg><strong>Swarm</strong><span class="pill"><i class="dot"></i>1 active</span><span class="muted">127.0.0.1 · Read-only</span></div>
+      <div class="mission"><div class="missionline"><h1>Improve checkout</h1><span class="count"><b>1/3</b> tasks</span></div><p>Simplify mobile checkout and prevent duplicate charges for the same order.</p></div>
       <div id="topics" class="topics"></div>
-      <div class="warning"><b class="warn">Engel</b><span>@test, çift tıklama testi için @ui’dan düğme seçicisini bekliyor.</span><button id="jump">#7’ye git ↗</button></div>
+      <div class="warning"><b class="warn">Blocker</b><span>@test needs the button selector from @ui for the double-click test.</span><button id="jump">Go to #7 ↗</button></div>
       <div class="workspace">
-        <div><div class="webtabs"><button id="activity" aria-pressed="true">Akış <span class="total">07</span></button><button id="roster" aria-pressed="false">Ekip <span class="total">05</span></button><button id="reset" class="reset" hidden></button></div><div class="feed" id="feed"></div></div>
+        <div><div class="webtabs"><button id="activity" aria-pressed="true">Activity <span class="total">07</span></button><button id="roster" aria-pressed="false">Team <span class="total">05</span></button><button id="reset" class="reset" hidden></button></div><div class="feed" id="feed"></div></div>
         <div class="chart">
-          <div class="chartheader"><strong>İletişim ağı</strong><small>5 üye</small></div>
+          <div class="chartheader"><strong>Communication graph</strong><small>5 members</small></div>
           <div class="graph" id="graph">
             <svg viewBox="0 0 430 295" preserveAspectRatio="none" fill="none" aria-hidden="true">
               <defs>
@@ -75,31 +75,31 @@
               <path d="M105 216 Q295 244 347 100" stroke="#ffca60" class="flow" stroke-width="1.9" marker-end="url(#hot)"/>
             </svg>
           </div>
-          <div class="chartfooter"><span>Bir üyeyi seçerek akışı filtrele.</span><button id="all">Tümü</button></div>
+          <div class="chartfooter"><span>Select a member to filter the feed.</span><button id="all">All</button></div>
         </div>
       </div>
     </section>
   </main>
-  <div class="askline"><strong>Bu yerleşim nasıl? Ajanlara ve mesajlara tıklayıp diğer görünümlere geçebilirsin.</strong><small>Geri bildirimi terminale yaz.</small></div>
+  <div class="askline"><strong>How does this layout look? Select an agent or message, or switch views to explore.</strong><small>Share feedback in the terminal.</small></div>
 </div>
 <script>
 const $ = id => document.getElementById(id);
 const members = {
-  coordinator:{color:'amber',state:'bekliyor',note:'son mesaj 1 dk',brief:'İşleri dağıt, engelleri çöz ve birleşik sonucu doğrula.',tools:'swarm · post_to_board · read_board · swarm_wait',action:'swarm · plan',result:'Ödeme koruması, mobil form ve E2E testi için üç iş tanımlandı.',xy:[50,50]},
-  api:{color:'mint',state:'bekliyor',note:'iş tamamlandı',brief:'Ödeme isteğini tekrar gelse bile yalnızca bir kez işle.',tools:'read · grep · edit · bash · post_to_board',action:'bash · bun test payments',result:'8 test geçti. Aynı istek anahtarı ikinci bir tahsilat oluşturmuyor.',xy:[17,26]},
-  ui:{color:'rose',state:'çalışıyor',note:'edit · 00:42',brief:'Mobil ödeme ekranını tek adıma indir. İstek sürerken ikinci gönderimi engelle.',tools:'read · glob · edit · bash · post_to_board',action:'edit · src/Checkout.tsx',result:'Ödeme düğmesi istek sürerken devre dışı kalacak. Erişilebilir düğme adı: Ödemeyi tamamla.',xy:[82,26]},
-  test:{color:'blue',state:'bekliyor',note:'engel · #7',brief:'Çift tıklamanın tek bir ödeme isteği gönderdiğini E2E testiyle doğrula.',tools:'read · grep · edit · bash · post_to_board',action:'post_to_board · blocked',result:'@ui Düğmenin son seçicisi nedir? Çift tıklama testi bunu bekliyor.',xy:[18,77]},
-  monitor:{color:'orange',state:'bekliyor',note:'izlemede',brief:'Ekip ilerleme kaydetmeden beklerse ortak panoyu incele ve koordinatöre bildir.',tools:'read_board · post_to_board · swarm_wait',action:'Beklemede',result:'Ekip hâlâ çalışıyor. Henüz model çağrısı yok.',xy:[82,77]}
+  coordinator:{color:'amber',state:'waiting',note:'last post 1m ago',brief:'Assign the work, resolve blockers, and verify the combined result.',tools:'swarm · post_to_board · read_board · swarm_wait',action:'swarm · plan',result:'Created three tasks: prevent duplicate charges, simplify the mobile form, and add an end-to-end test.',xy:[50,50]},
+  api:{color:'mint',state:'waiting',note:'task complete',brief:'Process each payment only once, even if the request is repeated.',tools:'read · grep · edit · bash · post_to_board',action:'bash · bun test payments',result:'8 tests passed. Reusing a request key does not create a second charge.',xy:[17,26]},
+  ui:{color:'rose',state:'working',note:'edit · 00:42',brief:'Reduce mobile checkout to one step. Prevent a second submission while the request is pending.',tools:'read · glob · edit · bash · post_to_board',action:'edit · src/Checkout.tsx',result:'The payment button will be disabled while the request is pending. Accessible name: Complete payment.',xy:[82,26]},
+  test:{color:'blue',state:'waiting',note:'blocker · #7',brief:'Add an end-to-end test to verify that a double click sends just one payment request.',tools:'read · grep · edit · bash · post_to_board',action:'post_to_board · blocked',result:'@ui What is the final button selector? I need it for the double-click test.',xy:[18,77]},
+  monitor:{color:'orange',state:'waiting',note:'on standby',brief:'Check the shared board and alert the coordinator if the team stops making progress.',tools:'read_board · post_to_board · swarm_wait',action:'On standby',result:'The team is still working. No model calls yet.',xy:[82,77]}
 };
-const topics=[['test','Engel','Çift tıklama testi','Düğme seçicisi bekleniyor · #7','warn','!'],['ui','Çalışıyor','Mobil ödeme formu','src/Checkout.tsx','blue','●'],['api','Tamamlandı','Tekrarlı istek koruması','8 test geçti · #5','good','✓']];
+const topics=[['test','Blocked','Double-click test','Waiting for button selector · #7','warn','!'],['ui','Working','Mobile checkout form','src/Checkout.tsx','blue','●'],['api','Complete','Duplicate charge protection','8 tests passed · #5','good','✓']];
 const posts=[
- ['coordinator','14:02','@api Tekrarlanan ödeme isteklerini tek işlem olarak ele al.'],
- ['coordinator','14:02','@ui Mobil ödeme formunu tek adıma indir.'],
- ['coordinator','14:02','@monitor İlerleme durursa panoyu kontrol et.'],
- ['coordinator','14:03','@test Çift tıklamada yalnızca bir ödeme alındığını doğrula.'],
- ['api','14:05','@coordinator Tekrarlı istek koruması hazır. 8 test geçti.','Aynı `Idempotency-Key` tekrar gönderildiğinde kayıtlı sonuç dönüyor.'],
- ['ui','14:06','@coordinator Mobil form hazır. Gönderim kilidini bağlıyorum.','İstek sürerken ödeme düğmesi devre dışı kalacak.'],
- ['test','14:06','@ui Ödeme düğmesinin son seçicisi ne olacak?','Çift tıklama testi için `data-testid="pay-submit"` kullanabilir miyim?']
+ ['coordinator','14:02','@api Treat repeated payment requests as a single transaction.'],
+ ['coordinator','14:02','@ui Reduce mobile checkout to one step.'],
+ ['coordinator','14:02','@monitor Check the board if progress stalls.'],
+ ['coordinator','14:03','@test Verify that a double click results in just one charge.'],
+ ['api','14:05','@coordinator Duplicate charge protection is ready. 8 tests passed.','Requests with the same `Idempotency-Key` return the saved result.'],
+ ['ui','14:06','@coordinator The mobile form is ready. I’m adding a submit lock.','The payment button will be disabled while the request is pending.'],
+ ['test','14:06','@ui Which selector should I use for the payment button?','Can I use `data-testid="pay-submit"` for the double-click test?']
 ];
 const icon = (id,large=false)=>{
  const m=members[id], active=id==='ui', asleep=!active&&!large;
@@ -134,17 +134,17 @@ function stream(){ const ids=matches(); if(following||!ids.includes(selected))se
  $('range').textContent=`${start+1}–${start+visible.length} / ${ids.length}${filter?' · @'+filter:''}`;
  $('logs').innerHTML=visible.map(i=>{const [id,time,body]=posts[i];return `<button class="log" data-post="${i}" aria-pressed="${selected===i}"><b class="accent">${selected===i?'›':''}</b><span class="seq">#${i+1}</span><time>${time}</time>${label(id)}<span>${paint(body)}</span></button>`}).join('');
  const [author,time,body,more]=posts[selected]; $('message').hidden=!showMessage;
- $('message').innerHTML=`<div class="labelrow"><strong>Mesaj</strong><span class="muted">#${selected+1} · ${author} · ${time}</span>${selected===6?'<span class="warn">engel</span>':''}</div><p>${paint(body)}${more?'<br>'+paint(more):''}</p>`;
- $('follow').textContent=following?'[takip: açık]':'[takip: kapalı]';$('follow').setAttribute('aria-pressed',following);
- $('filter').innerHTML=`<kbd>p</kbd>${filter?'filtreyi kaldır':'filtrele'}`;$('toggle').innerHTML=`<kbd>enter</kbd>mesajı ${showMessage?'gizle':'göster'}`;
+ $('message').innerHTML=`<div class="labelrow"><strong>Message</strong><span class="muted">#${selected+1} · ${author} · ${time}</span>${selected===6?'<span class="warn">blocker</span>':''}</div><p>${paint(body)}${more?'<br>'+paint(more):''}</p>`;
+ $('follow').textContent=following?'[follow: on]':'[follow: off]';$('follow').setAttribute('aria-pressed',following);
+ $('filter').innerHTML=`<kbd>p</kbd>${filter?'clear filter':'filter'}`;$('toggle').innerHTML=`<kbd>enter</kbd>${showMessage?'hide':'show'} message`;
 }
 function choose(i){selected=i; following=false; showMessage=true;stream()}
 function move(by){const ids=matches();choose(ids[Math.max(0,Math.min(ids.indexOf(selected)+by,ids.length-1))])}
 function details(id){const m=members[id];const related=posts.map((p,i)=>hasMember(p,id)?`<details><summary><span class="muted">#${i+1} · ${p[1]}</span> ${label(p[0])}</summary><div class="payload">${paint(p.slice(2).join(' '))}</div></details>`:'').join('');
- $('detail').innerHTML=`<div class="title block">${icon(id)}<div><h1><span>main › ${label(id)}</span></h1><div class="meta">${m.state} · ${m.note}</div></div><button class="back" data-page="board">← Pano</button></div><div class="block"><strong class="accent">Görev</strong><p>${m.brief}</p></div><div class="block"><strong class="accent">Araçlar</strong><p class="muted">${m.tools}</p></div><div class="block timeline"><div class="labelrow"><strong>Hareketler</strong><span class="muted">Ayrıntılar için satırı aç</span></div><details open><summary class="warn">${m.action}</summary><div class="payload">${paint(m.result)}</div></details>${related}</div><div class="keys"><button data-page="board"><kbd>esc</kbd>panoya dön</button></div>`;
+ $('detail').innerHTML=`<div class="title block">${icon(id)}<div><h1><span>main › ${label(id)}</span></h1><div class="meta">${m.state} · ${m.note}</div></div><button class="back" data-page="board">← Board</button></div><div class="block"><strong class="accent">Assignment</strong><p>${m.brief}</p></div><div class="block"><strong class="accent">Tools</strong><p class="muted">${m.tools}</p></div><div class="block timeline"><div class="labelrow"><strong>Activity</strong><span class="muted">Expand a row for details</span></div><details open><summary class="warn">${m.action}</summary><div class="payload">${paint(m.result)}</div></details>${related}</div><div class="keys"><button data-page="board"><kbd>esc</kbd>back to board</button></div>`;
  switchPage('detail');
 }
-const changes=[['src/Checkout.tsx','Hazırlanmamış','@@ -31,5 +31,8 @@ Checkout',[[31,31,'  return ('],[32,32,'    <form onSubmit={submit}>'],[33,'','-     <button>Öde</button>'],['',33,'+     <button type="submit" disabled={pending}>'],['',34,'+       {pending ? "İşleniyor…" : "Ödemeyi tamamla"}'],['',35,'+     </button>'],['',36,'+     <PaymentSummary />'],[34,37,'    </form>'],[35,38,'  );']]],['src/payments.ts','Hazırlanmış','@@ -18,3 +18,5 @@ pay',[[18,18,'  const order = await getOrder(id);'],[19,'','- return charge(order);'],['',19,'+ const key = order.paymentKey;'],['',20,'+ const receipt = await charge(order, { idempotencyKey: key });'],['',21,'+ return receipt;'],[20,22,'}']]]];
+const changes=[['src/Checkout.tsx','Unstaged','@@ -31,5 +31,8 @@ Checkout',[[31,31,'  return ('],[32,32,'    <form onSubmit={submit}>'],[33,'','-     <button>Pay</button>'],['',33,'+     <button type="submit" disabled={pending}>'],['',34,'+       {pending ? "Processing…" : "Complete payment"}'],['',35,'+     </button>'],['',36,'+     <PaymentSummary />'],[34,37,'    </form>'],[35,38,'  );']]],['src/payments.ts','Staged','@@ -18,3 +18,5 @@ pay',[[18,18,'  const order = await getOrder(id);'],[19,'','- return charge(order);'],['',19,'+ const key = order.paymentKey;'],['',20,'+ const receipt = await charge(order, { idempotencyKey: key });'],['',21,'+ return receipt;'],[20,22,'}']]]];
 function showFile(i){file=Math.max(0,Math.min(changes.length-1,i));const [name,kind,hunk,lines]=changes[file];
  $('files').innerHTML=changes.map((c,n)=>`<button data-file="${n}" aria-pressed="${n===file}"><span class="warn">M</span> ${c[0]}</button>`).join('');
  $('patch').innerHTML=`<div class="labelrow"><b>${kind}</b><span class="muted">${file+1}/${changes.length} · ${name}</span></div><div class="codebox block"><div class="hunk">${hunk}</div>${lines.map(([a,b,s])=>`<div class="${!a?'plus':!b?'minus':''}"><em>${a}</em><em>${b}</em>${s.replaceAll('<','&lt;')}</div>`).join('')}</div>`;

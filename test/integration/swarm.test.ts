@@ -1,5 +1,59 @@
 import { expect, test } from 'bun:test';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { launchOmp } from './omp.ts';
+
+test('profile commands and invalid policies never launch a team or dispatch a model request', async () => {
+  await using cli = await launchOmp(['.'], () => ({ text: 'Unexpected model call' }));
+  await cli.screen(/fixture-parent/);
+  cli.send('/swarm config\r');
+  await cli.screen(/Swarm configuration/);
+  const file = join(cli.agent, 'swarm.json');
+  expect(JSON.parse(readFileSync(file, 'utf8')).models.reviewer.tools).toEqual(['read', 'grep']);
+  cli.send('q');
+  await cli.screen(/fixture-parent/);
+  cli.send('/swarm config resett\r');
+  await cli.screen(/Usage: \/swarm config/);
+  const broken = '{"language":"en","maxWorkers":0}';
+  writeFileSync(file, broken);
+  cli.send('/swarm Try to start a task\r');
+  await cli.screen(/maxWorkers/);
+  cli.send('/swarm config edit\r');
+  await cli.screen(/Edit swarm.json/);
+  cli.send('\x1b');
+  await cli.screen(/fixture-parent/);
+  cli.send('/swarm config reset\r');
+  await cli.screen(/Reset Swarm configuration/);
+  cli.send('\x1b');
+  await cli.screen(/fixture-parent/);
+  expect(readFileSync(file, 'utf8')).toBe(broken);
+  cli.send('/swarm config reset\r');
+  await cli.screen(/Reset Swarm configuration/);
+  cli.send('\r');
+  await cli.screen(/Swarm configuration reset/);
+  expect(JSON.parse(readFileSync(file, 'utf8')).maxWorkers).toBe(6);
+  expect(cli.requests).toEqual([]);
+}, 20000);
+
+test('changing language without a team never sends a prompt, including invalid input', async () => {
+  await using cli = await launchOmp(['.'], () => ({ text: 'Unexpected model call' }));
+  await cli.screen(/fixture-parent/);
+  cli.send('/swarm lang en\r');
+  await cli.screen(/Swarm language: en/);
+  cli.send('/swarm board\r');
+  await cli.screen(/No saved team/);
+  cli.send('/swarm lang de\r');
+  await cli.screen(/Usage: \/swarm lang/);
+  cli.send('/swarm stop\r');
+  await cli.screen(/No active team/);
+  cli.send('/swarm lang tr\r');
+  await cli.screen(/Swarm dili: tr/);
+  cli.send('/swarm board\r');
+  await cli.screen(/Kayıtlı ekip yok/);
+  cli.send('/swarm lang auto\r');
+  await cli.screen(/Swarm dili: auto/);
+  expect(cli.requests).toEqual([]);
+}, 20000);
 
 test('normal OMP chat stays untouched, then two disjoint writers start before the overlapping writer', async () => {
   const release = Promise.withResolvers<void>();
@@ -34,6 +88,8 @@ test('normal OMP chat stays untouched, then two disjoint writers start before th
   });
   try {
     await cli.screen(/fixture-parent/);
+    cli.send('/swarm lang auto\r');
+    await cli.screen(/Swarm dili: auto/);
     cli.send('Sıradan soru\r');
     await cli.screen(/NormalChatReady/);
     const original = cli.requests[0].tools.map(t => t.function.name);
@@ -113,6 +169,8 @@ test('a mention racing with park is delivered once; stop leaves independent Hub 
   });
   try {
     await cli.screen(/fixture-parent/);
+    cli.send('/swarm lang tr\r');
+    await cli.screen(/Swarm dili: tr/);
     cli.send('/neighbor-start\r');
     await cli.screen(/NeighborStarted/);
     cli.send('/swarm Forma bak\r');

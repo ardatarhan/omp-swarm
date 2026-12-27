@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "@oh-my-pi/omptype/zod";
 import { getAgentDir, getProjectAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { languageModes } from "./language.ts";
 
 const workerName = /^[a-z][a-z0-9_-]{0,30}$/;
 const cap = z.number().int().min(1).max(12);
@@ -17,17 +18,35 @@ const roleSchema = z.object({
   max: cap.optional(),
 }).strict();
 const configSchema = z.object({
+  language: z.enum(languageModes).optional(),
   maxWorkers: cap.optional(),
+  extraTools: z.array(z.string().regex(/^[\w.-]+$/)).optional(),
   models: z.record(z.string().regex(workerName), roleSchema).optional(),
   compaction: z.object({ model: z.union([modelId, z.array(modelId)]).optional() }).strict().optional(),
 }).strict();
 
 export type RoleConfig = z.infer<typeof roleSchema>;
 export type RoleModels = Record<string, RoleConfig>;
-type SwarmFile = z.infer<typeof configSchema>;
+export type SwarmFile = z.infer<typeof configSchema>;
+
+export function defaultProfile(): SwarmFile {
+  return {
+    language: "en",
+    maxWorkers: 6,
+    models: {
+      default: { thinking: "medium" },
+      frontend: { thinking: "high" },
+      backend: { thinking: "high" },
+      reviewer: { tools: ["read", "grep"] },
+    },
+  };
+}
 export type SwarmConfig = {
   models: RoleModels;
+  extraTools: string[];
   compactionModels: string[];
+  /** Even an empty intersection overrides OMP's automatic model selection. */
+  compactionConfigured?: true;
   maxWorkers: number;
   /** Project-only roles must still count toward their original profile pool. */
   profileLimits?: RoleModels;
@@ -35,24 +54,28 @@ export type SwarmConfig = {
 
 function parseFile(value: unknown, path: string): SwarmFile {
   const result = configSchema.safeParse(value);
-  if (!result.success) throw new Error(`Invalid ${path}: ${result.error.message}`);
+  if (!result.success) {
+    const issue = result.error.issues[0];
+    throw new Error(`Invalid ${path}: ${issue.path.join(".") || "/"} ${issue.message}`);
+  }
   return result.data;
 }
 
-function readConfig(dir: string): SwarmFile {
-  const path = join(dir, "swarm.json");
-  let text: string;
+export function readOptional(path: string): string | undefined {
   try {
-    text = readFileSync(path, "utf8");
+    return readFileSync(path, "utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw new Error(`Cannot read ${path}: ${error}`);
   }
+}
+
+export function parseConfig(text: string, path: string): SwarmFile {
   let value: unknown;
   try {
     value = JSON.parse(text);
-  } catch (error) {
-    throw new Error(`Invalid JSON in ${path}: ${error}`);
+  } catch {
+    throw new Error(`Invalid JSON in ${path}`);
   }
   return parseFile(value, path);
 }
@@ -108,6 +131,7 @@ function restrict(profile: RoleConfig, project: RoleConfig): RoleConfig {
 }
 
 function merge(profile: SwarmFile, project: SwarmFile): SwarmConfig {
+  if (project.language !== undefined) throw new Error("Set language in the profile swarm.json, not .omp/swarm.json");
   const base = profile.models ?? {};
   const local = project.models ?? {};
   const roles = new Set([...Object.keys(base), ...Object.keys(local)]);
@@ -123,9 +147,11 @@ function merge(profile: SwarmFile, project: SwarmFile): SwarmConfig {
   const requested = list(project.compaction?.model);
   const config: SwarmConfig = {
     models,
+    extraTools: narrow([...new Set(profile.extraTools)], project.extraTools),
     compactionModels: ceiling ? narrow(ceiling, requested) : requested ?? [],
     maxWorkers: Math.min(profile.maxWorkers ?? 12, project.maxWorkers ?? 12),
   };
+  if (ceiling !== undefined || requested !== undefined) config.compactionConfigured = true;
   if (roles.size > Object.keys(base).length && Object.values(base).some(role => role.max)) config.profileLimits = base;
   return config;
 }
@@ -134,8 +160,21 @@ export function mergeConfig(profile: unknown = {}, project: unknown = {}): Swarm
   return merge(parseFile(profile, "profile swarm.json"), parseFile(project, ".omp/swarm.json"));
 }
 
-export function loadConfig(ctx: { cwd: string; isProjectTrusted(): boolean }): SwarmConfig {
-  return merge(readConfig(getAgentDir()), ctx.isProjectTrusted() ? readConfig(getProjectAgentDir(ctx.cwd)) : {});
+type ConfigContext = { cwd: string; isProjectTrusted(): boolean };
+
+export function loadSettings(ctx: ConfigContext) {
+  const path = join(getAgentDir(), "swarm.json");
+  const text = readOptional(path);
+  const profile = text === undefined ? defaultProfile() : parseConfig(text, path);
+  const projectPath = ctx.isProjectTrusted() ? join(getProjectAgentDir(ctx.cwd), "swarm.json") : undefined;
+  const local = projectPath && readOptional(projectPath);
+  const project = local !== undefined ? parseConfig(local, projectPath!) : {};
+  return { path, projectPath: local === undefined ? undefined : projectPath,
+    language: profile.language ?? "en", config: merge(profile, project) };
+}
+
+export function loadConfig(ctx: ConfigContext): SwarmConfig {
+  return loadSettings(ctx).config;
 }
 
 function observer(name: string) {

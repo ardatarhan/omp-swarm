@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { AssistantMessage } from '@oh-my-pi/pi-ai';
 import { Flag, is, isUsageLimitOutcome, parseRateLimitReason } from '@oh-my-pi/pi-ai/error';
+import type { Language } from './language.ts';
 
 export type LimitKind = 'quota' | 'busy' | 'refused';
 
@@ -68,11 +69,12 @@ export function retryAfterMs(hint: RetryHint, now = Date.now()): number | undefi
 
 type Choose = (models: string[]) => string;
 export type LimitDecision = { next?: string; kind?: LimitKind; reason: string };
-const reasons: Record<LimitKind, string> = {
-  quota: 'Modelin kullanım kotası doldu.',
-  refused: 'Sağlayıcı bu modeli kabul etmedi.',
-  busy: 'Sağlayıcı meşgul veya erişilemiyor.',
-};
+export const limitReasons = {
+  quota: { tr: 'Modelin kullanım kotası doldu.', en: 'The model’s usage quota has been reached.' },
+  refused: { tr: 'Sağlayıcı bu modeli kabul etmedi.', en: 'The provider rejected this model.' },
+  busy: { tr: 'Sağlayıcı meşgul veya erişilemiyor.', en: 'The provider is busy or unavailable.' },
+  error: { tr: 'İşçi hatayla karşılaştı. Ayrıntılar yerel ajan geçmişinde.', en: 'Worker error. See the local agent history for details.' },
+} as const satisfies Record<LimitKind | 'error', Record<Language, string>>;
 
 /** One instance per swarm. Only OMP retries a request on the same model. */
 export class Limits {
@@ -138,11 +140,12 @@ export class Limits {
   }
 
   /** After SDK retries settle, choose a worker-local fallback or return a safe pause reason. */
-  recover(current: string, models: readonly string[] | undefined, available: (id: string) => boolean, error: string | AssistantMessage, choose?: Choose): LimitDecision {
+  recover(current: string, models: readonly string[] | undefined, available: (id: string) => boolean,
+    error: string | AssistantMessage, choose?: Choose, language: Language = 'tr'): LimitDecision {
     const failure = limitKind(error);
-    if (!failure) return { reason: 'İşçi hatayla karşılaştı. Ayrıntılar yerel ajan geçmişinde.' };
+    if (!failure) return { reason: limitReasons.error[language] };
     this.exhaust(current, failure);
     const kind = this.exhausted(current) ?? failure;
-    return { kind, reason: reasons[kind], next: this.fallback(current, models, available, choose) };
+    return { kind, reason: limitReasons[kind][language], next: this.fallback(current, models, available, choose) };
   }
 }

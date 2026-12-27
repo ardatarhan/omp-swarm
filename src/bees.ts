@@ -10,7 +10,7 @@ export function graphicsSupported(env: NodeJS.ProcessEnv) {
   }) !== null;
 }
 
-// Pi Swarm's 25 × 17 pixel art (MIT, see LICENSE). OMP custom rows are a
+// Adapted 25 × 17 pixel art (MIT, see LICENSE). OMP custom rows are a
 // canvas, not an image placement surface: paint pairs of pixels as ANSI cells.
 const colors = ['f7d45f', 'e466a6', '708bff', 'f1a252', '64c4a5', 'b49ae0'];
 const shades = ['b95c32', 'a93476', '434ab0', 'b7412f', '326e57', '6c508a'];

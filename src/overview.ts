@@ -5,6 +5,7 @@ import {
 } from "node:fs";
 import { extname, isAbsolute, join, relative, sep } from "node:path";
 import { observer, type Board, type Member, type Post, type SwarmPlan } from "./board.ts";
+import { observerBrief } from "./language.ts";
 
 type Ref = { member?: string; seq?: number };
 type Copy = { title: string; line: string };
@@ -46,10 +47,6 @@ export type Overview = { plan: SwarmPlan; view: OverviewView };
 export type Options = { now?: number; staleMs?: number; imageRoots?: readonly string[] };
 
 const maxJsonBytes = 64 * 1024;
-
-export function isTurkish(goal: string): boolean {
-  return /[çğıİöşü]|\b(?:ve|veya|bir|ile|için|yap|ekle|yaz|kontrol et|test et|incele|uygula|hazırla|yenile|tamamla)\b/iu.test(goal);
-}
 
 const tr = {
   done: "tamamlandı", active: "çalışıyor", blocked: "engellendi", failed: "başarısız",
@@ -129,7 +126,8 @@ function assignedText(progress?: Progress) {
 
 /** Local details retain the complete assignment rather than the short dashboard title. */
 export function currentAssignment(board: Board, member: Member) {
-  if (member.name === "coordinator" || observer(member.name)) return member.brief;
+  if (member.name === "coordinator") return member.brief;
+  if (member.name === "monitor" || member.name === "narrator") return observerBrief(board.language, member.name);
   return assignedText(currentProgress(board).facts.get(member.name)) ?? (board.taskAfter ? undefined : member.brief);
 }
 
@@ -276,7 +274,7 @@ function groupProgress(plan: SwarmPlan, workstreams: Workstream[], turkish: bool
 
 export function buildOverview(board: Board, options: Options = {}): Overview {
   const now = options.now ?? Date.now();
-  const turkish = isTurkish(board.goal);
+  const turkish = board.language === "tr";
   const progress = currentProgress(board);
   const plan = projectPlan(board, progress);
   const staleBefore = board.completed || board.done ? -Infinity : now - (options.staleMs ?? staleMs);

@@ -2,12 +2,9 @@
 
 const $ = id => document.getElementById(id);
 const tabs = document.querySelectorAll('[data-tab]');
-const states = {
-  working: 'Çalışıyor', waiting: 'Bekliyor', paused: 'Duraklatıldı', killed: 'Çıkarıldı',
-  active: 'Çalışıyor', queued: 'Sırada', blocked: 'Engel', review: 'İncelemede',
-  done: 'Tamamlandı', failed: 'Başarısız',
-};
-const clock = new Intl.DateTimeFormat('tr-TR', { hour: '2-digit', minute: '2-digit' });
+let language;
+let states;
+let clock;
 let current;
 let latest;
 let paused = false;
@@ -16,6 +13,43 @@ let edges = [];
 let frames = [];
 let selectedImage;
 const colors = new Map();
+
+const t = (tr, en) => language === 'en' ? en : tr;
+
+function setLanguage(next) {
+  if (language === next) return;
+  language = next;
+  document.documentElement.lang = language;
+  clock = new Intl.DateTimeFormat(t('tr-TR', 'en-US'), { hour: '2-digit', minute: '2-digit' });
+  states = {
+    working: t('Çalışıyor', 'Working'), waiting: t('Bekliyor', 'Waiting'),
+    paused: t('Duraklatıldı', 'Paused'), killed: t('Çıkarıldı', 'Removed'),
+    active: t('Çalışıyor', 'Active'), queued: t('Sırada', 'Queued'),
+    blocked: t('Engel', 'Blocked'), review: t('İncelemede', 'In review'),
+    done: t('Tamamlandı', 'Completed'), failed: t('Başarısız', 'Failed'),
+  };
+  $('access').textContent = t('Salt okunur', 'Read-only');
+  $('mission').ariaLabel = t('Hedef', 'Goal');
+  $('topics').ariaLabel = t('Görevler', 'Tasks');
+  $('alerts').ariaLabel = t('Engeller ve incelemeler', 'Blockers and reviews');
+  $('activity').ariaLabel = t('Ortak pano', 'Shared board');
+  $('views').ariaLabel = t('Pano görünümleri', 'Board views');
+  $('tab-feed').textContent = t('Akış', 'Feed');
+  $('tab-team').textContent = t('Ekip', 'Team');
+  $('tab-media').textContent = t('Görüntüler', 'Screenshots');
+  $('search').placeholder = t('Mesaj ara, @üye, #no…', 'Search messages, @member, #id…');
+  $('search').ariaLabel = t('Mesaj ara', 'Search messages');
+  $('filter').ariaLabel = t('Üyeye göre filtrele', 'Filter by member');
+  $('posts').ariaLabel = t('Ortak mesajlar', 'Shared messages');
+  $('graph-title').textContent = t('İletişim ağı', 'Communication network');
+  $('graph-hint').textContent = t('Bir üyeyi seçerek akışı filtrele.', 'Select a member to filter the feed.');
+  $('reset').textContent = t('Tümü', 'All');
+  $('links-title').textContent = t('Bağlantılar', 'Connections');
+  $('lightbox').ariaLabel = t('Ekran görüntüsü', 'Screenshot');
+  $('prev').ariaLabel = t('Önceki görüntü', 'Previous screenshot');
+  $('next').ariaLabel = t('Sonraki görüntü', 'Next screenshot');
+  $('close').textContent = t('Kapat', 'Close');
+}
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -50,6 +84,7 @@ function renderMission({ goal, running_summary, narrated, workstreams, threads, 
   $('goal').textContent = goal.line;
   $('goal').hidden = !goal.line || goal.title === goal.line;
   $('progress').textContent = `${workstreams.filter(w => w.state === 'done').length}/${workstreams.length}`;
+  $('tasks').textContent = t('görev', workstreams.length === 1 ? 'task' : 'tasks');
   $('summary').textContent = running_summary;
   $('summary').hidden = !narrated;
   $('topics').replaceChildren(...workstreams.map(task => {
@@ -67,12 +102,13 @@ function renderMission({ goal, running_summary, narrated, workstreams, threads, 
   $('alerts').replaceChildren(...attention.map(item => {
     const owner = item.refs.find(ref => ref.member)?.member;
     const seq = item.refs.find(ref => ref.seq)?.seq;
-    const label = item.kind === 'review' ? 'İnceleme' : item.kind === 'failure' ? 'Hata' : item.severity === 'high' ? 'Engel' : 'Güncelleme yok';
+    const label = item.kind === 'review' ? t('İnceleme', 'Review') : item.kind === 'failure' ? t('Hata', 'Error')
+      : item.severity === 'high' ? states.blocked : t('Güncelleme yok', 'No updates');
     const row = el('div', 'alert');
     row.append(el('b', null, label), el('span', null, `@${owner} · ${item.why}`));
     const visible = seq && current.posts.some(p => p.id === seq);
     if (visible || owner) {
-      const jump = el('button', null, visible ? `#${seq} · Mesaja git ↗` : 'Akışı aç ↗');
+      const jump = el('button', null, visible ? `#${seq} · ${t('Mesaja git', 'Go to message')} ↗` : t('Akışı aç ↗', 'Open feed ↗'));
       jump.onclick = () => {
         $('filter').value = visible ? '' : owner;
         $('search').value = visible ? `#${seq}` : '';
@@ -90,7 +126,7 @@ function renderMission({ goal, running_summary, narrated, workstreams, threads, 
 function renderTeam(members) {
   const filter = $('filter');
   const previous = filter.value;
-  filter.replaceChildren(new Option('Tüm üyeler', ''), ...members.map(m => new Option(`@${m.name}`, m.name)));
+  filter.replaceChildren(new Option(t('Tüm üyeler', 'All members'), ''), ...members.map(m => new Option(`@${m.name}`, m.name)));
   if (colors.has(previous)) filter.value = previous;
   $('count-team').textContent = members.length;
   $('team').replaceChildren(...members.map(({ name, state, stage, group, observer }) => {
@@ -99,15 +135,15 @@ function renderTeam(members) {
     const task = current.view.workstreams.find(w => w.owners.includes(name));
     text.append(el('span', `name ${colors.get(name)}`, name),
       el('span', 'seq', ` · ${states[state]}${group ? ' · @' + group : ''}`));
-    if (task) text.append(el('span', `stage ${stage}`, ` · Görev: ${task.title} (${states[stage]})`));
-    if (observer) text.append(el('span', 'seq', ' · Gözlemci'));
+    if (task) text.append(el('span', `stage ${stage}`, ` · ${t('Görev', 'Task')}: ${task.title} (${states[stage]})`));
+    if (observer) text.append(el('span', 'seq', t(' · Gözlemci', ' · Observer')));
     row.append(avatar(name), text);
     return row;
   }));
 }
 
 function badgeLabel(post) {
-  return post.final ? 'Sonuç' : post.brief ? 'Atama' : states[post.stage] || '';
+  return post.final ? t('Sonuç', 'Result') : post.brief ? t('Atama', 'Assignment') : states[post.stage] || '';
 }
 
 function postNode(post) {
@@ -149,23 +185,25 @@ function visibleLinks(posts) {
 
 function renderFeed() {
   const member = $('filter').value;
-  const query = $('search').value.trim().toLocaleLowerCase('tr');
+  const query = $('search').value.trim().toLocaleLowerCase(language);
   const posts = current.posts.filter(post => {
     if (member && member !== post.author && !post.to.includes(member)) return false;
     if (!query) return true;
     if (/^#\d+$/.test(query)) return `#${post.id}` === query;
-    return `@${post.author} ${post.body} ${badgeLabel(post)}`.toLocaleLowerCase('tr').includes(query);
+    return `@${post.author} ${post.body} ${badgeLabel(post)}`.toLocaleLowerCase(language).includes(query);
   });
   $('count-feed').textContent = current.meta.totalPosts > posts.length ? `${posts.length}/${current.meta.totalPosts}` : posts.length;
   $('posts').replaceChildren(...posts.reverse().map(postNode));
-  if (!posts.length) $('posts').append(el('p', 'empty', member || query ? 'Eşleşen mesaj yok.' : 'Henüz ortak mesaj yok.'));
+  if (!posts.length) $('posts').append(el('p', 'empty', member || query
+    ? t('Eşleşen mesaj yok.', 'No matching messages.') : t('Henüz ortak mesaj yok.', 'No shared messages yet.')));
   for (const button of document.querySelectorAll('[data-member]')) {
     button.setAttribute('aria-pressed', String(button.dataset.member === member));
   }
   edges = member || query ? visibleLinks(posts) : current.edges;
   $('connections').hidden = !edges.length;
   $('edges').replaceChildren(...edges.map(edge => el('li', null, `${edge.from} → ${edge.to} · ${edge.count}`)));
-  $('graph-meta').textContent = `${current.members.length} üye · ${edges.length} bağ`;
+  const count = current.members.length;
+  $('graph-meta').textContent = `${count} ${t('üye', count === 1 ? 'member' : 'members')} · ${edges.length} ${t('bağ', edges.length === 1 ? 'link' : 'links')}`;
   drawGraph();
 }
 
@@ -247,7 +285,7 @@ function renderMedia(next) {
     button.onclick = () => showFrame(index);
     return button;
   }));
-  if (!frames.length) $('media').append(el('p', 'empty', 'Henüz görüntü yok.'));
+  if (!frames.length) $('media').append(el('p', 'empty', t('Henüz görüntü yok.', 'No screenshots yet.')));
   if ($('lightbox').open) {
     const index = frames.findIndex(f => f.url === selectedImage);
     if (index < 0) $('lightbox').close();
@@ -257,6 +295,7 @@ function renderMedia(next) {
 
 function render(snapshot) {
   current = snapshot;
+  setLanguage(snapshot.language);
   $('dashboard').hidden = false;
   colors.clear();
   let index = 0;
@@ -271,17 +310,19 @@ function render(snapshot) {
 function status() {
   const pill = $('connection');
   pill.className = !connected ? 'failed' : paused ? 'paused' : 'live';
-  if (!connected) pill.textContent = 'Bağlantı kesildi';
-  else if (paused) pill.textContent = latest === current ? 'Duraklatıldı' : 'Güncelleme var';
-  else if (current.meta.stopped) pill.textContent = 'Durduruldu';
-  else if (current.meta.completed) pill.textContent = 'Tamamlandı';
-  else pill.textContent = `${current.members.filter(m => m.state === 'working').length} aktif`;
-  $('pause').disabled = !latest;
-  $('pause').textContent = paused ? 'Devam et' : 'Duraklat';
-  $('pause').title = paused ? 'Son güncellemeyi göster (P)' : 'Yalnızca panel güncellemelerini duraklat (P)';
+  if (!connected) pill.textContent = t('Bağlantı kesildi', 'Disconnected');
+  else if (paused) pill.textContent = latest === current ? states.paused : t('Güncelleme var', 'Update available');
+  else if (current.meta.stopped) pill.textContent = t('Durduruldu', 'Stopped');
+  else if (current.meta.completed) pill.textContent = states.done;
+  else pill.textContent = `${current.members.filter(m => m.state === 'working').length} ${t('aktif', 'active')}`;
+  $('pause').hidden = !latest;
+  $('pause').textContent = paused ? t('Devam et', 'Resume') : t('Duraklat', 'Pause');
+  $('pause').title = paused ? t('Son güncellemeyi göster (P)', 'Show the latest update (P)')
+    : t('Yalnızca panel güncellemelerini duraklat (P)', 'Pause dashboard updates only (P)');
   $('pause').setAttribute('aria-pressed', String(paused));
 }
 
+setLanguage(document.documentElement.lang);
 for (const button of tabs) button.onclick = () => showTab(button.dataset.tab);
 $('search').oninput = $('filter').onchange = () => {
   renderFeed();

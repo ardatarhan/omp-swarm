@@ -1,5 +1,6 @@
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { type Compaction, summaryMessage } from "./context.ts";
+import { resolveLanguage, type LanguageMode } from "./language.ts";
 
 export const stages = ["working", "review", "waiting", "blocked", "failed", "done"] as const;
 export type Stage = (typeof stages)[number];
@@ -98,6 +99,8 @@ export class Board {
   narration?: Narration;
   title = "";
   goal = "";
+  languageMode: LanguageMode = "auto";
+  get language() { return resolveLanguage(this.languageMode, this.goal); }
   taskAfter = 0;
   /** Posts each member has read from the board since its last delivery. */
   shown = new Map<string, Set<number>>();

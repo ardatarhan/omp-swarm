@@ -1,6 +1,7 @@
 import type { AgentMessage } from '@oh-my-pi/pi-agent-core';
 import type { Usage } from '@oh-my-pi/pi-ai';
 import { isContextOverflow } from '@oh-my-pi/pi-ai/error';
+import { t, type Language } from './language.ts';
 
 export type Anchor = { name: string; summary: string };
 export type Compaction = { summary: string; from: number; at: number; time: number };
@@ -20,17 +21,17 @@ function stageName(name?: string) {
   return name?.trim().slice(0, 80).replace(/\p{Surrogate}$/u, '');
 }
 
-export function checkpointAnchor({ name, summary }: Partial<Anchor>): Anchor | undefined {
+export function checkpointAnchor({ name, summary }: Partial<Anchor>, language: Language = 'tr'): Anchor | undefined {
   if (!summary?.trim()) return;
   const stage = stageName(name);
-  if (!stage) throw new Error('Kontrol noktasına ad verin.');
-  if (summary.length > 24_000) throw new Error('Özet en fazla 24000 karakter olabilir.');
+  if (!stage) throw new Error(t(language, 'Kontrol noktasına ad verin.', 'Give the checkpoint a name.'));
+  if (summary.length > 24_000) throw new Error(t(language, 'Özet en fazla 24000 karakter olabilir.', 'The summary cannot exceed 24000 characters.'));
   return { name: stage, summary: summary.trim() };
 }
 
 /** Saving returns tool details for the journal. Lookup always reads the raw history, never the provider view. */
-export function checkpoint(history: readonly AgentMessage[], args: Partial<Anchor>) {
-  const saved = checkpointAnchor(args);
+export function checkpoint(history: readonly AgentMessage[], args: Partial<Anchor>, language: Language = 'tr') {
+  const saved = checkpointAnchor(args, language);
   const reply = (text: string, anchor?: Anchor) => ({ content: [{ type: 'text' as const, text }], details: anchor ? { anchor } : {} });
   if (saved) return reply(`Checkpoint "${saved.name}" saved. Earlier results may be shortened; rely on your summary.`, saved);
   const stage = stageName(args.name);
@@ -39,7 +40,7 @@ export function checkpoint(history: readonly AgentMessage[], args: Partial<Ancho
       const anchor = anchorOf(history[i]);
       if (anchor?.name === stage) return reply(anchor.summary);
     }
-    throw new Error(`Kontrol noktası bulunamadı: ${stage}`);
+    throw new Error(`${t(language, 'Kontrol noktası bulunamadı', 'Checkpoint not found')}: ${stage}`);
   }
   const names: string[] = [];
   for (const message of history) {
@@ -135,7 +136,7 @@ function occupied(usage: Usage): number {
   return usage.totalTokens > 0 ? usage.totalTokens - extra : usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
 }
 
-/** Approximation for reminder spacing only. OMP owns actual compaction and its budget. */
+/** Estimate the portion not covered by provider usage, including retained checkpoint output. */
 function estimate(message: AgentMessage): number {
   if (message.role !== 'user' && message.role !== 'developer' && message.role !== 'assistant' && message.role !== 'toolResult') return 0;
   if (typeof message.content === 'string') return Math.ceil(message.content.length / 4);
@@ -180,6 +181,15 @@ export function contextTokens(history: readonly AgentMessage[], compaction?: Com
   }
   for (let i = start; i < history.length; i++) tokens += count(i < edge ? shortened(history[i]) : history[i]);
   return tokens;
+}
+
+/** The SDK commits the tool result before emitting message_end. Measure after checkpoint pruning. */
+export function needsCheckpointCompaction(history: readonly AgentMessage[]) {
+  // Result events arrive individually. A later sibling can push the retained batch over the limit.
+  for (let i = history.length - 1; i >= 0 && history[i].role === 'toolResult'; i--) {
+    if (anchorOf(history[i])) return contextTokens(history) > 200_000;
+  }
+  return false;
 }
 
 export function isOverflow(message: AgentMessage | undefined, contextWindow?: number): boolean {

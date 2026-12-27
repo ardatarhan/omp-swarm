@@ -166,6 +166,19 @@ test('Turkish goal localizes progress and blockers without translating names or 
   expect(view.attention[0].title).toBe('@search engellendi');
   expect(view.attention[0].why).toBe('Seçici eksik');
   expect(view.workstreams.find(w => w.state === 'blocked')?.owners).toEqual(['search']);
+  b.languageMode = 'en';
+  const english = buildOverview(b).view;
+  expect(english.running_summary).toContain('1/2 done');
+  expect(english.attention[0]).toMatchObject({ title: '@search blocked', why: 'Seçici eksik' });
+  b.languageMode = 'auto';
+  expect(buildOverview(b).view.running_summary).toBe(view.running_summary);
+  b.record({ type: 'dispatch', state: 'pending', goal: 'Search for the missing selector' });
+  expect(b.language).toBe('en');
+  b.languageMode = 'tr';
+  expect(b.language).toBe('tr');
+  b.languageMode = 'auto';
+  b.record({ type: 'dispatch', state: 'pending', goal: 'Yeni pencere' });
+  expect(b.language).toBe('tr');
 });
 
 test('a plan must cover assigned workers, once per task list and once across one to six groups', () => {

@@ -7,6 +7,10 @@ import {
 import { approvalRestrictions, resolveApproval, resolveApprovalFromContext } from '@oh-my-pi/pi-coding-agent/tools/approval';
 import { lookup } from '@oh-my-pi/pi-coding-agent/config/registry';
 import { observer } from './board.ts';
+import type { SwarmConfig } from './config.ts';
+import type { ExternalTool } from './external.ts';
+import type { AgentToolContext } from '@oh-my-pi/pi-agent-core';
+import { t, type Language } from './language.ts';
 
 export type Options = NonNullable<Parameters<typeof createAgentSession>[0]>;
 type Assistant = Extract<ExtensionAgentMessage, {role: 'assistant'}>;
@@ -21,6 +25,9 @@ type ToolOptions = Pick<Options, 'customTools'> & {
   readOnly?: boolean;
   /** Root-scoped replacements, never unrestricted SDK file tools. */
   guardedTools?: Options['customTools'];
+  /** Parent-backed adapters, never ambient MCP or extension discovery in the worker. */
+  externalTools?: readonly ExternalTool[];
+  policy?: () => { tools?: string[]; codemode?: boolean; extraTools: string[] };
 };
 
 export type WorkerOptions = ToolOptions & Pick<Options,
@@ -28,6 +35,8 @@ export type WorkerOptions = ToolOptions & Pick<Options,
 > & {
   name: string;
   brief: string;
+  compactionModels?: readonly string[];
+  language?: () => Language;
   onOperator(text: string): void;
   onPeer?(text: string, from: string): void;
   /** Local history only: messages and errors may contain private content. */
@@ -40,10 +49,17 @@ export type WorkerOptions = ToolOptions & Pick<Options,
   shouldPark?(): boolean;
 };
 
+type WorkerSession = AgentSession & {
+  getProgrammaticToolContext?(): AgentToolContext | undefined;
+  setCompactionModelOrder?(ids: readonly string[]): void;
+  requestCheckpointCompaction?(): void;
+};
+
 export interface Worker {
-  readonly session: AgentSession;
+  readonly session: WorkerSession;
   readonly hubId: string | undefined;
   readonly direct: boolean | undefined;
+  refreshLanguage?(): void;
   permits(name: string): boolean;
   grantedTools(): string[];
   /** Undefined continues the caller's prepared context, without replaying a failed batch via retry(). */
@@ -55,7 +71,7 @@ export interface Worker {
 const reads = ['read', 'grep', 'find'];
 const mutations = ['edit', 'write', 'bash'];
 const builtin = [...reads, ...mutations];
-const board = ['read_board', 'post_to_board', 'swarm_wait', 'checkpoint', 'read_overview', 'publish_overview', 'batch'];
+const board = ['read_board', 'post_to_board', 'swarm_wait', 'checkpoint', 'read_overview', 'publish_overview', 'codemode'];
 const publishes = ['post_to_board', 'publish_overview', 'checkpoint'];
 
 export function allowed(requested: readonly string[], parent: readonly string[], readOnly: boolean) {
@@ -67,7 +83,7 @@ const modes = ['always-ask-cached', 'always-ask', 'write', 'yolo'] as const;
 
 // Admission only decides which names are exposed. The SDK evaluates actual arguments
 // (a read can require exec) under the stricter mode and without copy-only grants.
-export function workerSettings(parent: Settings, scoped: Settings, cwd = parent.getCwd()) {
+export function workerSettings(parent: Settings, scoped: Settings, cwd = parent.getCwd(), external: ToolOptions['externalTools'] = []) {
   const source = resolveApprovalFromContext({settings: parent});
   const target = resolveApprovalFromContext({settings: scoped});
   const mode = modes[Math.min(modes.indexOf(source.approvalMode), modes.indexOf(target.approvalMode))];
@@ -81,6 +97,14 @@ export function workerSettings(parent: Settings, scoped: Settings, cwd = parent.
       (to.source === 'user' && from.source !== 'user' && source.approvalMode !== 'yolo')) {
       policies[name] = 'prompt';
     }
+  }
+  // The adapter always goes back through the live parent gate. A headless child cannot
+  // answer its prompts, but it must not override an additional restriction in a copy.
+  for (const { name, approval } of external) {
+    const from = resolveApproval({ name, approval }, {}, source.approvalMode, source.userPolicies);
+    const to = resolveApproval({ name, approval }, {}, target.approvalMode, target.userPolicies);
+    policies[name] = from.policy === 'deny' || to.policy === 'deny' ||
+      (to.policy === 'prompt' && from.policy !== 'prompt') ? 'deny' : 'allow';
   }
   const overrides: Record<string, unknown> = {
     'tools.approvalMode': mode, 'tools.approval': policies, includeWorkspaceTree: false,
@@ -116,13 +140,16 @@ function samePolicy(parent: Settings, settings: Settings, keys: string[]) {
 export function restrictedTools(options: ToolOptions, parent: Settings, settings = parent) {
   const active = typeof options.parentTools === 'function' ? options.parentTools() : options.parentTools ?? [];
   const readOnly = options.readOnly ?? true;
+  const policy = options.policy?.();
   const sameInterceptor = samePolicy(parent, settings, ['toolInterceptor.enabled', 'toolInterceptor.rules']);
   const customTools = (options.customTools ?? []).filter(({name, approval}) => {
     if (!board.includes(name) || !sameInterceptor) return false;
+    if (name === 'codemode' && policy?.codemode === false) return false;
     const tier = typeof approval === 'string' ? approval : typeof approval === 'object' ? approval.tier : 'exec';
     return approved(parent, name, tier) && approved(settings, name, tier);
   });
   const approvedNames = allowed(options.tools, active, readOnly).filter(name => {
+    if (policy?.tools && !policy.tools.includes(name)) return false;
     const tier = reads.includes(name) ? 'read' : name === 'bash' ? 'exec' : 'write';
     if (!sameInterceptor || !approved(parent, name, tier) || !approved(settings, name, tier)) return false;
     if (name === 'bash' && !samePolicy(parent, settings, [
@@ -130,7 +157,8 @@ export function restrictedTools(options: ToolOptions, parent: Settings, settings
     ])) return false;
     return true;
   });
-  const toolNames = approvedNames.some(name => mutations.includes(name)) ? approvedNames : approvedNames.filter(name => {
+  const canWrite = approvedNames.some(name => mutations.includes(name));
+  const toolNames = canWrite ? approvedNames : approvedNames.filter(name => {
     const guarded = options.guardedTools?.find(tool => tool.name === name);
     if (!guarded) return false;
     if (!guarded.approvalCacheTargets &&
@@ -138,21 +166,41 @@ export function restrictedTools(options: ToolOptions, parent: Settings, settings
     customTools.push(guarded);
     return true;
   });
+  if (sameInterceptor) {
+    for (const tool of options.externalTools ?? []) {
+      if (builtin.includes(tool.name) || board.includes(tool.name)) continue;
+      if (!canWrite && tool.approval !== 'read') continue;
+      if (policy && (!policy.extraTools.includes(tool.name) || (policy.tools && !policy.tools.includes(tool.name)))) continue;
+      if (!tool.available() || !approved(settings, tool.name, tool.approval)) continue;
+      const { approvalMode, userPolicies } = resolveApprovalFromContext({ settings: parent });
+      if (resolveApproval(tool, {}, approvalMode, userPolicies).policy !== 'deny') customTools.push(tool);
+    }
+  }
   for (const {name} of customTools) if (!toolNames.includes(name)) toolNames.push(name);
   return {toolNames, customTools};
 }
 
-export function compatible(ctx: ExtensionContext): string | undefined {
+/** Both capabilities ship in the same versioned host. Catch mismatches before dispatch. */
+export function requireSwarmHost(ctx: ExtensionContext, config: SwarmConfig, lang: Language) {
+  if (!config.compactionConfigured && !config.extraTools.length) return;
+  if ('getExternalTool' in ctx && typeof ctx.getExternalTool === 'function') return;
+  throw new Error(t(lang, 'extraTools ve compaction.model için omp-swarm komutunu kullanın.',
+    'Use the omp-swarm launcher for extraTools or compaction.model.'));
+}
+
+export function compatible(ctx: ExtensionContext, language: Language = 'tr'): string | undefined {
   // restrictToolNames and allowRestrictedCustomTools are SDK options, not runtime feature flags.
   if (VERSION !== '19.8.14' || typeof createAgentSession !== 'function') {
-    return 'Kısıtlı işçi araçları için OMP 19.8.14 gerekir.';
+    return t(language, 'Kısıtlı işçi araçları için OMP 19.8.14 gerekir.', 'Restricted worker tools require OMP 19.8.14.');
   }
-  if (typeof ctx.startAgent !== 'function') return 'Agent Hub başlatılamıyor: ctx.startAgent yok.';
+  if (typeof ctx.startAgent !== 'function') return t(language,
+    'Agent Hub başlatılamıyor: ctx.startAgent yok.', 'Cannot start Agent Hub: ctx.startAgent is unavailable.');
   if (typeof AgentRegistry !== 'function' || typeof SessionManager?.inMemory !== 'function') {
-    return 'OMP yalıtılmış işçi kaydını desteklemiyor.';
+    return t(language, 'OMP yalıtılmış işçi kaydını desteklemiyor.', 'OMP does not support isolated worker registration.');
   }
   if (!ctx.modelRegistry?.authStorage || typeof ctx.modelRegistry.mirrorInputs?.().settings?.cloneForCwd !== 'function') {
-    return 'Ana oturumun model, kimlik veya izin ayarları devralınamıyor.';
+    return t(language, 'Ana oturumun model, kimlik veya izin ayarları devralınamıyor.',
+      'Cannot inherit model, authentication or permission settings from the main session.');
   }
 }
 
@@ -171,20 +219,22 @@ export function hubMessage(message: Assistant, direct: boolean): Assistant {
 }
 
 /** OMP persists every completed job's result, including a handoff to the mailbox. */
-export function hubResult(state: 'queued' | 'private' | 'public', text = '') {
-  if (state === 'queued') return 'İleti sıraya alındı. İşlenmeyi bekliyor.';
-  return state === 'private' ? 'Özel tur tamamlandı.' : text || 'Tur tamamlandı.';
+export function hubResult(state: 'queued' | 'private' | 'public', text = '', language: Language = 'tr') {
+  if (state === 'queued') return t(language, 'İleti sıraya alındı. İşlenmeyi bekliyor.', 'Message queued. Awaiting processing.');
+  if (state === 'private') return t(language, 'Özel tur tamamlandı.', 'Private turn completed.');
+  return text || t(language, 'Tur tamamlandı.', 'Turn completed.');
 }
 
-function cancelled() {
-  return new DOMException('İşçi turu iptal edildi.', 'AbortError');
+export function turnActivity(language: Language, direct: boolean, tool = false) {
+  if (direct) return t(language, 'Özel tur', 'Private turn');
+  return tool ? t(language, 'Araç çalışıyor', 'Running tool') : t(language, 'Çalışıyor', 'Working');
 }
 
 export function turnLimit(previous: AgentSession['costCapRefusal'], current: AgentSession['costCapRefusal'],
-  deadline: number | undefined, parked: boolean) {
+  deadline: number | undefined, parked: boolean, language: Language = 'tr') {
   if (current && current !== previous) return new Error(current.message);
   if (!parked && deadline !== undefined && Date.now() >= deadline) {
-    return new DOMException('İşçi turunun süresi doldu.', 'TimeoutError');
+    return new DOMException(t(language, 'İşçi turunun süresi doldu.', 'Worker turn timed out.'), 'TimeoutError');
   }
 }
 
@@ -200,14 +250,18 @@ export async function retireWhenIdle(latest: () => Promise<void>, detach: () => 
 }
 
 export async function openWorker(ctx: ExtensionContext, options: WorkerOptions): Promise<Worker> {
-  const reason = compatible(ctx);
+  const { language = (): Language => 'tr' } = options;
+  function cancelled() {
+    return new DOMException(t(language(), 'İşçi turu iptal edildi.', 'Worker turn cancelled.'), 'AbortError');
+  }
+  const reason = compatible(ctx, language());
   if (reason) throw new Error(reason);
   const cwd = options.cwd ?? ctx.cwd;
   const model = options.model ?? ctx.model;
-  if (!model) throw new Error('İşçi için model seçilmedi.');
+  if (!model) throw new Error(t(language(), 'İşçi için model seçilmedi.', 'No model selected for the worker.'));
   const parent = ctx.modelRegistry.mirrorInputs().settings!;
   const scoped = await (options.settings ?? parent).cloneForCwd(cwd);
-  const settings = workerSettings(parent, scoped, ctx.cwd);
+  const settings = workerSettings(parent, scoped, ctx.cwd, options.externalTools);
   const observing = observer(options.name);
   const {toolNames, customTools} = restrictedTools(options, parent, settings);
   const {session} = await createAgentSession({
@@ -233,13 +287,20 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
           enabled.some(name => reads.includes(name) && session.hasBuiltInTool(name))) ||
         customTools.some(tool => names.includes(tool.name) &&
           (!enabled.includes(tool.name) || session.hasBuiltInTool(tool.name)))) {
-      throw new Error('OMP işçi araçlarını izin verilen listeyle sınırlayamadı.');
+      throw new Error(t(language(), 'OMP işçi araçlarını izin verilen listeyle sınırlayamadı.',
+        'OMP could not restrict worker tools to the allowed list.'));
     }
   }
   try {
+    if (options.compactionModels !== undefined) {
+      const workerSession: WorkerSession = session;
+      if (!workerSession.setCompactionModelOrder) throw new Error(t(language(),
+        'compaction.model için omp-swarm komutunu kullanın.', 'Use the omp-swarm launcher for compaction.model.'));
+      workerSession.setCompactionModelOrder(options.compactionModels);
+    }
     checkTools(toolNames);
     if (session.model?.id !== model.id || session.model.provider !== model.provider) {
-      throw new Error('OMP istenen işçi modelini kullanamadı.');
+      throw new Error(t(language(), 'OMP istenen işçi modelini kullanamadı.', 'OMP could not use the requested worker model.'));
     }
   } catch (error) {
     await session.dispose();
@@ -250,6 +311,10 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
   let hub: ExtensionAgentStarted | undefined;
   let active: ExtensionAgentRunContext | undefined;
   let direct: boolean | undefined;
+  let runningTool = false;
+  function refreshLanguage() {
+    if (active && direct !== undefined) active.setActivity(turnActivity(language(), direct, runningTool));
+  }
   let turnNames: string[] | undefined;
   let closing: Promise<void> | undefined;
   let settled = Promise.resolve();
@@ -277,7 +342,7 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
 
   async function aside(text: string) {
     if (lifetime.signal.aborted || active?.signal.aborted || direct !== false || !session.isStreaming || options.shouldPark?.()) {
-      throw new Error('İşçi ortak iletiye hazır değil.');
+      throw new Error(t(language(), 'İşçi ortak iletiye hazır değil.', 'The worker is not ready for a public message.'));
     }
     // Streaming + agent attribution goes straight to the literal aside queue. Idle
     // sendUserMessage would instead run prompt() and auto-attach @file references.
@@ -295,9 +360,11 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
     signal.addEventListener('abort', abort, {once: true});
     active = turn;
     direct = privateTurn;
+    runningTool = false;
     const unsubscribe = session.subscribe(event => {
       if (event.type === 'tool_execution_start') {
-        turn.setActivity(privateTurn ? 'Özel tur' : 'Araç çalışıyor');
+        runningTool = true;
+        refreshLanguage();
       }
       if (event.type !== 'message_end') return;
       const {message} = event;
@@ -312,13 +379,13 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
     });
     try {
       if (signal.aborted) throw cancelled();
-      turn.setActivity(privateTurn ? 'Özel tur' : 'Çalışıyor');
+      refreshLanguage();
       // Claims use the same ceiling as dispatch. Waiting for a claim may
       // remove permissions, but must never add a previously unclaimed write.
       const admitted = currentTools();
       turnNames = admitted;
       const admission = await options.beforeTurn?.(privateTurn, signal, followUp);
-      if (admission === 'queued') return hubResult(admission);
+      if (admission === 'queued') return hubResult(admission, '', language());
       release = admission;
       const permitted = currentTools().filter(name => admitted.includes(name));
       turnNames = permitted;
@@ -328,7 +395,7 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
       }
       checkTools(permitted);
       if (signal.aborted) throw cancelled();
-      const expired = turnLimit(previousRefusal, session.costCapRefusal, options.deadline, false);
+      const expired = turnLimit(previousRefusal, session.costCapRefusal, options.deadline, false, language());
       if (expired) throw expired;
       if (text === undefined) {
         await session.agent.continue(signal);
@@ -343,11 +410,11 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
       }
       await session.waitForRunEnd();
       if (signal.aborted) throw cancelled();
-      const limit = turnLimit(previousRefusal, session.costCapRefusal, options.deadline, options.shouldPark?.() === true);
+      const limit = turnLimit(previousRefusal, session.costCapRefusal, options.deadline, options.shouldPark?.() === true, language());
       if (limit) throw limit;
       if (last?.stopReason === 'aborted') throw cancelled();
-      if (last?.stopReason === 'error') throw new Error(last.errorMessage || 'Model yanıtı başarısız.');
-      return hubResult(privateTurn ? 'private' : 'public', result);
+      if (last?.stopReason === 'error') throw new Error(last.errorMessage || t(language(), 'Model yanıtı başarısız.', 'Model response failed.'));
+      return hubResult(privateTurn ? 'private' : 'public', result, language());
     } catch (cause) {
       const error = signal.aborted ? cancelled() : cause instanceof Error ? cause : new Error(String(cause));
       options.onError?.(error, privateTurn);
@@ -369,7 +436,7 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
     return work;
   }
   function publish(work: Promise<string>) {
-    return work.catch(() => { throw new Error('İşçi turu tamamlanamadı.'); });
+    return work.catch(() => { throw new Error(t(language(), 'İşçi turu tamamlanamadı.', 'Worker turn could not be completed.')); });
   }
 
   async function detach() {
@@ -419,7 +486,7 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
   }
 
   return {
-    session, permits, aside,
+    session, permits, aside, refreshLanguage,
     grantedTools() {
       if (lifetime.signal.aborted || active?.signal.aborted) return [];
       const enabled = turnNames ?? session.getEnabledToolNames();

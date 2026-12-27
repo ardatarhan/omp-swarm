@@ -31,7 +31,7 @@ function stream(model: string, index: number, reply: Reply) {
 }
 
 /** One temporary HOME, project, profile and loopback provider per real OMP terminal. */
-export async function launchOmp(extensions: string[], script: Script) {
+export async function launchOmp(extensions: string[], script: Script, configure?: (agent: string, cwd: string) => Promise<void>) {
   const home = await mkdtemp(join(tmpdir(), 'omp-swarm-'));
   const cwd = join(home, 'project');
   const agent = join(home, '.omp', 'agent');
@@ -66,7 +66,9 @@ export async function launchOmp(extensions: string[], script: Script) {
     await writeFile(join(agent, 'config.yml'), 'retry:\n  modelFallback: false\ncomposer:\n  predictions: false\n');
     let output = '';
     const decoder = new TextDecoder();
-    const child = Bun.spawn([process.execPath, resolve('node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js'),
+    await configure?.(agent, cwd);
+    const cli = process.env.SWARM_TEST_CLI ?? resolve('node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js');
+    const child = Bun.spawn([process.execPath, cli,
       '--no-extensions', ...extensions.flatMap(path => ['-e', resolve(path)]), '--model', 'fixture/fixture-parent',
       '--no-title', '--no-spotlight', '--no-prewalk', '--no-lsp', '--no-skills', '--no-context-files',
     ], { cwd, env: { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: home, TERM: 'xterm-256color',
@@ -75,8 +77,11 @@ export async function launchOmp(extensions: string[], script: Script) {
       terminal: { cols: 150, rows: 45, data(_, data) { output += decoder.decode(data, { stream: true }); } },
     });
     const terminal = child.terminal!;
+    let starting = !!process.env.SWARM_TEST_CLI;
     async function until(label: string, ready: () => unknown) {
-      const deadline = Date.now() + 5000;
+      // Loading the isolated source SDK is slower than starting the bundled CLI on a cold cache.
+      const deadline = Date.now() + (starting ? 12000 : 5000);
+      starting = false;
       while (!ready()) {
         const error = events.find(event => event.name === 'error');
         if (error || child.exitCode !== null || Date.now() > deadline) {

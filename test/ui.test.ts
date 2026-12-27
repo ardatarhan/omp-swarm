@@ -5,10 +5,12 @@ import { join } from 'node:path';
 import type { ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { stripVTControlCharacters as plain } from 'node:util';
 import type { AgentMessage } from '@oh-my-pi/pi-agent-core';
+import { decodeMouse } from '@oh-my-pi/pi-tui/driver/input/mouse';
 import { visibleWidth } from '@oh-my-pi/pi-tui/text/width';
 import { AgentDetail, trajectory } from '../src/agent-detail.ts';
 import { beeSprite, graphicsSupported } from '../src/bees.ts';
 import { Board } from '../src/board.ts';
+import { mountControls, shortcut } from '../src/controls.ts';
 import { BoardView, layout, widget } from '../src/ui.ts';
 
 const privateHistory = [
@@ -63,6 +65,29 @@ function fixture(graphics = false, focus?: 'agents') {
     get closed() { return closed; }, get changes() { return changes; } };
 }
 
+test('switching language updates narrow and wide panels without translating public or private text', () => {
+  const { board, screen, press } = fixture();
+  expect(screen()).toContain('Genel bakış');
+  board.languageMode = 'en';
+  board.refresh();
+  expect(screen(44, 12)).toContain('Messages');
+  for (const width of [90, 91, 92]) expect(screen(width).trimEnd()).toMatch(/Esc(?: back)?$/);
+  expect(screen()).toContain('Overview · 1/3 complete · 1 blocker');
+  expect(screen()).toContain('Güncelliyorum');
+  expect(plain(widget(board, 120))).toContain('1 working · 3 messages');
+  press('k', 'o');
+  expect(screen()).toContain('Agent › ui');
+  press('\x0f');
+  const detail = screen();
+  expect(detail).toContain('Local history · 4 steps');
+  expect(detail).toContain('Input · Özel soru');
+  expect(detail).toContain('Error');
+  expect(detail).not.toMatch(/hidden reasoning|internal details/);
+  board.languageMode = 'tr';
+  board.refresh();
+  expect(screen()).toContain('Yerel geçmiş · 4 adım');
+});
+
 test('narrow or short screens keep just the focused panel and fit Unicode into terminal cells', () => {
   expect(layout(44, 28)).toBe('focus');
   expect(layout(120, 8)).toBe('focus');
@@ -82,6 +107,7 @@ test('narrow or short screens keep just the focused panel and fit Unicode into t
 
 test('grouped progress prioritizes the blocker and keeps worker counts independent of observers', () => {
   const { board, screen } = fixture();
+  board.languageMode = 'tr';
   const full = screen();
   expect(full).toMatch(/Ödemeyi yenile.*Mobil ekranlar/);
   expect(full).toMatch(/1\/3 tamamlandı.*1 engel/);
@@ -241,6 +267,78 @@ test('unplanned teams show all workers when tall and follow roster selection in 
   expect(screen(80, 20).split('Ekip')[0]).toMatch(/test.*Engel #3/);
   press('\t', 'G');
   expect(screen(80, 20).split('Ekip')[0]).toContain('worker-9');
+});
+
+test('wheel moves one focused item even over another pane and across a multi-column roster', () => {
+  const { board, view, press, screen } = fixture(true);
+  const wheel = (code: number) => view.handleMouse(decodeMouse(`\x1b[<${code};1;1M`)!);
+  screen();
+  expect(wheel(64)).toBe(true);
+  expect(screen()).toContain('› #2');
+  board.post('api', 'New traffic');
+  expect(wheel(65)).toBe(true);
+  expect(screen()).toContain('› #3');
+  press('\t');
+  expect(screen()).toContain('› coordinator');
+  wheel(65);
+  expect(screen()).toContain('› api');
+  expect(wheel(66)).toBe(false);
+  expect(wheel(0)).toBe(false);
+  wheel(64);
+  expect(screen()).toContain('› coordinator');
+  press('\t');
+  expect(screen(44, 14)).toContain('› #3');
+});
+
+test('wheel scrolls the selected message by a line without changing the selected post', () => {
+  const { board, view, press, screen } = fixture();
+  board.post('ui', Array.from({ length: 24 }, (_, i) => `row ${i + 1}`).join('\n'));
+  press('\r');
+  const first = () => screen(44, 10).match(/Mesaj · #4[^\n]*\n\s*row (\d+)/)?.[1];
+  expect(first()).toBe('1');
+  view.handleMouse(decodeMouse('\x1b[<65;1;1M')!);
+  expect(first()).toBe('2');
+  view.handleMouse(decodeMouse('\x1b[<64;44;10M')!);
+  expect(first()).toBe('1');
+});
+
+test('shortcuts respect remaps, shadowed extension chords, release events and paste', () => {
+  expect(shortcut('\x1bs', () => ({ kind: 'keybinding', keybindings: ['app.btw.fold'] }))).toBe('board');
+  expect(shortcut('\x1b[115;3u', () => undefined)).toBe('board');
+  expect(shortcut('\x1b[120;3u', () => undefined)).toBe('hide');
+  for (const key of ['\x1bs', '\x1bx']) {
+    expect(shortcut(key, () => ({ kind: 'extension', extensionPath: '/other' }))).toBeUndefined();
+    expect(shortcut(key, () => ({ kind: 'keybinding', keybindings: ['app.btw.fold', 'app.retry'] }))).toBeUndefined();
+    expect(shortcut(key, () => ({ kind: 'keybinding', keybindings: ['app.btw.fold'], extensionPath: '/other' }))).toBeUndefined();
+  }
+  for (const input of ['s', '\x1b[115;3:3u', '\x1b[120;3:2u', '\x1b[200~\x1bs\x1b[201~']) {
+    expect(shortcut(input, () => undefined)).toBeUndefined();
+  }
+});
+
+test('a hidden idle tray returns on a new post, never on a redraw or after disposal', () => {
+  const { board } = fixture();
+  let input: Parameters<ExtensionContext['ui']['onTerminalInput']>[0] | undefined;
+  let visible = false;
+  const release = mountControls(board, {
+    onTerminalInput(handler) { input = handler; return () => { input = undefined; }; },
+    setWidget(_key, content) { visible = content !== undefined; },
+  }, () => undefined, () => true, () => { throw new Error('unexpected board'); });
+  expect(visible).toBe(true);
+  expect(input!('\x1bx')).toBeUndefined();
+  expect(visible).toBe(true);
+  board.update({ ...board.members.get('ui')!, state: 'waiting' });
+  expect(input!('\x1bx')).toEqual({ consume: true });
+  expect(visible).toBe(false);
+  board.record({ type: 'title', title: 'Still hidden' });
+  expect(visible).toBe(false);
+  board.post('ui', 'New report');
+  expect(visible).toBe(true);
+  input!('\x1bx');
+  release();
+  board.post('ui', 'No longer active');
+  expect(visible).toBe(false);
+  expect(input).toBeUndefined();
 });
 
 test('page-down continues at the next visible message line, never at a screen-sized offset', () => {

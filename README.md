@@ -1,72 +1,236 @@
-# OMP Swarm
+# ![OMP Swarm — One conversation. A team of coding agents.](docs/media/banner.png)
 
-Aynı OMP sohbetinden bir ekibe iş dağıtın. Terminal panosunda hangi ajanın çalıştığını, neyi beklediğini ve kimden yardım istediğini görün. İsterseniz aynı ortak akışı yerel tarayıcı panelinden izleyin.
+<p align="center">
+  <img src="docs/media/badges.png" width="590" alt="Version 0.1.0 · OMP 19.8.14 · Bun 1.5 · TypeScript strict · MIT">
+</p>
 
-[Pi Swarm](https://github.com/ersintarhan/pi-swarm/tree/89fa2fef54749a6f3c9308e994da0c42f27e2efe) uyarlamasıdır. OMP’nin kendi modellerini, oturumlarını ve Agent Hub’ını kullanır. Ayrı bir Pi kurulumu veya ikinci bir API anahtarı gerekmez.
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#terminal-board">Terminal board</a> ·
+  <a href="#web-dashboard">Web dashboard</a> ·
+  <a href="#commands">Commands</a> ·
+  <a href="#configuration">Configuration</a>
+</p>
 
-## Çalıştırma
+Give **Oh My Pi** a goal. Your conversation becomes the coordinator, and agents work in parallel on separate parts of the project. See who owns each task, spot blockers, and follow up with one agent without leaving the terminal.
 
-Hedef: **OMP 19.8.14**, geliştirme ve bağımlılık kurulumu için **Bun 1.5**. Depo dizininde:
+![Swarm assigns checkout work to frontend, backend, QA, and review agents. The board updates as they post results and a blocker.](docs/media/dispatch.gif)
+
+*Demo: prevent duplicate payments at checkout. These captures use the real extension with scripted local model responses.*
+
+## Quick start
+
+Swarm uses your OMP models, credentials, sessions, and Agent Hub. No extra API key or hosted service is required.
+
+From the extension directory, with **OMP 19.8.14** and **Bun 1.5** installed:
 
 ```sh
 bun install --frozen-lockfile
-omp --no-extensions -e .
+omp plugin link .
+bun run host:install
 ```
 
-Başka bir proje üzerinde çalışmak için o dizinden `omp -e /tam/yol/omp-swarm` çalıştırın. Kalıcı yerel bağlantı isterseniz eklenti dizininde `omp plugin link .` kullanın ve OMP’yi yeniden açın. `--no-tools` eklentilerin yüklenmesini de durdurur. `/model` ile çalışan bir model seçin.
+Run `omp-swarm` in your project, choose a model with `/model`, and try the example:
 
 ```text
-/swarm Ödeme formunu sadeleştir. Arayüz ve API ayrı ilerlesin, çift tıklamayı test edin.
+/swarm Prevent duplicate payments at checkout. Split the UI, API, tests and review.
 /swarm board
-@ui Düğmenin yüklenirken devre dışı kaldığını da kontrol et.
 ```
 
-Özel not göndermeden önce panoda ajanın adını kontrol edin. Örnekte isim `ui`. Ekipte olmayan bir isme yazdığınız `@isim mesaj` özel sayılmaz; OMP bunu normal girdi olarak işler.
+<details>
+<summary>Which launcher should I use?</summary>
 
-| Komut | İşlev |
+- `omp-swarm` uses a private copy of OMP 19.8.14 with worker access to approved extension and MCP tools, ordered summaries, large-checkpoint compaction and native wheel input. On macOS or Linux, the installer needs `patch` and a hoisted Bun install. Put `~/.local/bin` on your `PATH`.
+- `omp` still runs your original binary. The linked plugin works there too, but an effective `extraTools` grant, explicit `compaction.model` or Codemode in a session with protected values requires `omp-swarm`. Ordinary OMP keeps its own compaction timing.
+
+Both commands use the same OMP profile and linked checkout. The installer stages the runtime under `~/.local/share/omp-swarm/`, checks its version and updates **only** `~/.local/bin/omp-swarm`. It does not change your keymap or copy credentials. Rerun the installer after changing the host patch. To go back, use `omp`; remove the `omp-swarm` symlink to uninstall the launcher.
+
+</details>
+
+<details>
+<summary>Try it without a permanent link</summary>
+
+After installing dependencies, run this from the project you want to work on:
+
+```sh
+omp --no-extensions -e /absolute/path/to/omp-swarm
+```
+
+Leave out `--no-tools`: it also disables extensions.
+
+</details>
+
+## Terminal board
+
+A reviewer is blocked. Select their post and press `o` to inspect the assignment, allowed tools, and local history. Press `Esc` to return, then `p` to filter the feed by author.
+
+![Inspect the reviewer, move to the frontend post, expand its tool history, and filter the board by author.](docs/media/inspect.gif)
+
+| Navigate | Inspect | Follow |
+| --- | --- | --- |
+| `↑` `↓` or `j` `k` to select | `Enter` for details | `f` to follow new posts |
+| `Tab` to switch panels | `o` to open the agent | `p` to filter by author |
+| `Esc` to go back | `z` to zoom | `d` to review the diff |
+
+With a team active, `Alt+S` opens the board and `Alt+X` hides an idle tray until the next public post. Other shortcut assignments take precedence. Outside Swarm, `Alt+S` keeps OMP's usual behavior. On terminals that send wheel events, each notch moves one item in the focused pane.
+
+Terminals without graphics support use a text view. For a private follow-up, check the agent's exact name on the board first:
+
+```text
+@frontend Check that the Pay button stays disabled until the request finishes.
+```
+
+**Unknown names go to ordinary OMP chat, not a private agent.**
+
+<details>
+<summary>Full-size screenshots · Board and agent history</summary>
+
+### Team overview
+
+![Terminal board with three workstreams, six team members, and the selected frontend update.](docs/media/board.png)
+
+### Inside an agent
+
+![Frontend assignment, file ownership, allowed tools, and the expanded board post in local history.](docs/media/agent.png)
+
+</details>
+
+## Web dashboard
+
+Run `/swarm web` to open a read-only view on your machine. Jump from a blocker to its message, search the feed, or select an agent in the communication graph to see their posts.
+
+![Local dashboard showing checkout tasks, a blocked review, the activity feed, and links between agents.](docs/media/dashboard.webp)
+
+**Pause** freezes your view, not the workers. `/swarm web stop` closes the dashboard without stopping the team.
+
+## Commands
+
+| Command | What it does |
 | --- | --- |
-| `/swarm` | Görev satırını hazırlar, tek başına ajan başlatmaz. |
-| `/swarm <görev>` | Ekibi başlatır veya mevcut ekibe yeni iş verir. |
-| `/swarm board` | Etkin ya da son durdurulan ekibin panosunu gösterir. |
-| `/swarm agents` | Ajanın görevini, mesajlarını ve araç kullanımını açar. OMP’nin `/agents` komutu değişmez. |
-| `@isim mesaj` | Mevcut ajana ayrı bir özel tur gönderir. |
-| `/swarm diff` | Geçerli Git ağacındaki değişiklikleri gösterir. Ekip gerektirmez. |
-| `/swarm web` | Yalnızca bu bilgisayardan erişilebilen salt okunur paneli açar. |
-| `/swarm web stop` | Ekip çalışmaya devam ederken web panelini kapatır. |
-| `/swarm stop` | Ekip işlerini ve paneli kapatır. Geçmiş ve dosya değişiklikleri korunur. |
+| `/swarm` | Prepare the input line without starting workers. |
+| `/swarm <goal>` | Start a team or give the current team another task. |
+| `/swarm board` | Open the current or last stopped team's board. |
+| `/swarm agents` | Inspect agents without changing OMP's built-in `/agents`. |
+| `@name <message>` | Send a private follow-up to an existing agent. |
+| `/swarm diff` | Review the current Git working tree, even without a team. |
+| `/swarm web` | Open the local dashboard. |
+| `/swarm web stop` | Close the dashboard only. |
+| `/swarm stop` | Stop the team and dashboard. Keep history and file changes. |
 
-Panoda oklar veya `j/k` ile gezin, `Enter` ile ayrıntıya, `o` ile ajana geçin. `p` filtreler, `f` en yeni iletiyi izler, `z` büyütür, `Esc` geri döner. Grafik desteklenmiyorsa metin görünümü kullanılır.
+Each explicit goal, including a follow-up, locks the coordinator's workspace tools until it assigns work to a real worker. A plan, a failed assignment or a standby observer does not unlock them. Ordinary chats are unaffected.
 
-## Dosyalar ve izinler
+## Configuration
 
-Varsayılan olarak ajanlar **aynı klasörde** çalışır. Farklı alanlar eşzamanlı ilerler; aynı dosya veya dizine yazacak işler sıraya girer. Belirsiz yazma kapsamı diğer yazanları bekler. Bu koordinasyon kuralı bir kabuk korumalı alanı değildir. `bash` ayrı bir yetkidir. Salt okunur roller yalnızca proje ve izinli beceri dosyalarını inceleyebilir. OMP’nin izin kararı aktarılamıyorsa araç çalıştırılmaz.
+Swarm creates `~/.omp/agent/swarm.json` on first use in a main session. Custom profiles use their own agent directory. Existing settings are preserved, including a previous `swarm-language` preference unless the JSON file already sets `language`.
 
-Ayrı kopya gerekiyorsa görevde hangi ajanın ayrı çalışacağını ve değişiklikleri kimin birleştireceğini belirtin. Git projelerinde worktree, diğerlerinde dosya kopyası kullanılır. Birleştirme, commit ve push kendiliğinden yapılmaz. Korunan kopyanın bildirilen yolunda `git status` ve `git diff` ile değişiklikleri inceleyin; Git dışındaysa dosyaları karşılaştırın. İzlenmeyen dosyalar ve yalnız o kopyadaki commit’ler de korunur.
+| Command | What it does |
+| --- | --- |
+| `/swarm config` | Show profile and project paths, effective roles, and limits. Close with `Esc` or `q`. |
+| `/swarm config edit` | Edit the profile in OMP. Invalid edits are not saved. |
+| `/swarm config reset` | Restore the default profile after confirmation. Project files stay untouched. |
+| `/swarm lang` | Show the current interface language. |
+| `/swarm lang en` | Switch to English. Use `tr` for Turkish or `auto` to follow the goal. |
 
-## Rol ayarları
+These commands make no model requests. A malformed file blocks new goals. You can repair a broken profile with `/swarm config edit`. If the file changed on disk while you were editing, reopen it before saving.
 
-OMP profilinin ajan dizinindeki `swarm.json` üst sınırı belirler. Projedeki `.omp/swarm.json` bu sınırları daraltabilir. Örnek:
+<details>
+<summary>Default profile · Six workers, English interface, read-only reviewer</summary>
+
+```json
+{
+  "language": "en",
+  "maxWorkers": 6,
+  "models": {
+    "default": { "thinking": "medium" },
+    "frontend": { "thinking": "high" },
+    "backend": { "thinking": "high" },
+    "reviewer": { "tools": ["read", "grep"] }
+  }
+}
+```
+
+`language` belongs to the profile. Changes apply immediately to the terminal and open dashboard, not to existing messages or files. In `auto` mode, the interface starts in Turkish, then uses Turkish for detected Turkish goals and English otherwise.
+
+</details>
+
+<details>
+<summary>Project overrides · Narrow permissions and worker limits</summary>
+
+A trusted project's `.omp/swarm.json` can narrow the profile's limits and permissions. Swarm ignores this file in untrusted projects. This example allows three workers and limits the reviewer role to one agent with the `read` tool:
 
 ```json
 {
   "maxWorkers": 3,
   "models": {
-    "ui": { "tools": ["read", "edit"], "max": 1 },
-    "review": { "tools": ["read", "grep"] }
+    "reviewer": { "max": 1, "tools": ["read"] }
   }
 }
 ```
 
-`ui-mobile` için önce tam ad, sonra `ui`, sonra `default` kullanılır. `model` bir `sağlayıcı/model` kimliği veya sıralı yedek listesidir. Belirtmezseniz koordinatörün modeli kullanılır. `spread` yükü sağlayıcılara dağıtır. `thinking`, `skills`, `tools`, `codemode` ve `max` rol başına ayarlanır. En fazla 12 işçi olabilir; duraklayan ve bekleyenler bu sayıya dahildir. Ayarlar yeni atamada tekrar okunur.
+</details>
 
-Her çalışan model kendi kotasını kullanır. İlk işçiyle hazır bekleyen `monitor`, iş bitmeden ekip yaklaşık üç dakika hareketsiz kaldığında çalışır. Ortak özet için görevde `narrator` adını açıkça belirtin: `/swarm Ödeme sayfasını incele, özet için @narrator kullan.` Görevde bu adı kullanmak koordinatöre gözlemciyi ekleme izni verir. Bu iki gözlemci de uyandığında model kullanır. Görev tamamlanınca ekip takip işleri için bekler. Kayıtlı oturumu açmak yarım kalan araçları otomatik çalıştırmaz.
+<details>
+<summary>Role inheritance, model selection, and fallback behavior</summary>
 
-## Gizlilik
+- **Roles:** `frontend-mobile-2` inherits from `default`, `frontend`, and `frontend-mobile`. More specific settings take precedence. New assignments reread both files without restarting running workers.
+- **Models:** Set `model` to an available `provider/id` or an ordered list of fallbacks. Without a selection, workers use the coordinator's model. `spread: true` distributes work across available providers and models in that list. A replacement list needs its own `spread` setting.
+- **Limits:** `maxWorkers` and each role's `max` accept integers from 1 to 12. Waiting and paused workers count. Retired workers and observers do not. Omitting `maxWorkers` from a custom profile leaves the hard ceiling of 12.
+- **Capabilities:** A role can set `thinking`, `tools`, `skills`, and `codemode`. Projects cannot widen profile allowlists. Observers do not receive worker tools.
+- **Compaction:** With `omp-swarm`, set `compaction.model` to a `provider/id` or ordered array of available IDs. Summaries try distinct eligible models in order, then the current worker, without switching its chat model. `[]` means worker only. Omit the field for OMP defaults. A successful checkpoint with more than **200,000 retained tokens** after pruning requests compaction after the tool batch. A parked worker stays parked. Raw local history is preserved.
 
-Özel mesajlar ve yanıtları yerel ajan geçmişinde kalabilir; şifreli bir kanal değildir. Ajan geçmişini başka bir ajana kopyalamayı açıkça isterseniz özel konuşmalar da taşınabilir. Web paneline araç dökümleri, özel mesajlar ve ham hatalar gönderilmez. Ortak panoya kendi yazdığınız metin görünür; sır veya erişim anahtarı paylaşmayın.
+</details>
 
-Panel `127.0.0.1` üzerinde rastgele port ve özel bağlantıyla çalışır. Bağlantıyı bilen yerel uygulamalar paneli okuyabilir. Tarayıcıda duraklatmak yalnız görünümü dondurur. Paneli kapatmak için `/swarm web stop` kullanın. Kayıtlı ekiplerin `plan.json` ve `view.json` çıktıları ayrıdır; yalnızca o ekibin çıktı dizinindeki doğrulanmış PNG, JPEG veya WebP görüntüleri paylaşılabilir (dosya başına en çok 8 MiB, son 24 farklı görüntü).
+<details>
+<summary>Worker tools and JavaScript · Optional profile settings</summary>
 
-## Lisans
+This example grants a read-only extension named `catalog_price` to a worker with a restricted tool list. Replace the example name with an enabled tool's exact OMP name. To restrict the grant to just this role, also give other roles explicit `tools` lists without that name.
 
-Pi Swarm’dan uyarlanan kaynak ve görseller özgün [MIT lisansı](LICENSE) kapsamındadır.
+```json
+{
+  "extraTools": ["catalog_price"],
+  "models": {
+    "buyer": { "tools": ["read", "catalog_price"], "codemode": true }
+  }
+}
+```
+
+`extraTools` is empty by default. A project can narrow the profile list but cannot grant new tools. A role's `tools` list is another ceiling. Swarm never starts a new MCP server for a worker. It checks the original tool and current permissions on each call. Observers get none. Read-only workers need tools marked read-safe by OMP; an MCP read-only hint alone is not enough.
+
+**External calls run in the parent's directory**, even for a worker in a copy. Grant only trusted tools. A copy does not isolate their effects.
+
+A worker with `codemode: true` can call `codemode` with a JavaScript function body in `code`:
+
+```js
+const price = await tool('catalog_price', { item: 'apple' });
+store.lastPrice = Number(price);
+return { dozen: store.lastPrice * 12 };
+```
+
+The QuickJS sandbox has no host imports, filesystem, network or process APIs. `tool` returns text and throws on failure. It only exposes the worker's permitted workspace and external tools, not board controls. Each script gets fresh globals. The JSON `store` survives successful scripts in the same live worker, separately for public and private turns.
+
+Limits: 16 sequential calls, 250 ms of JavaScript, 30 seconds total, 16 MiB heap, 65,536 UTF-16 units each for code, request, store and output, and 262,144 per child result.
+
+</details>
+
+## Workspaces and costs
+
+Workers share the project directory by default. Writers with disjoint paths can run together. Overlapping or unspecified write scopes queue. **This is scheduling, not a sandbox.** Shell access is a separate permission. Read-only roles can inspect the project and approved skill files. If a required OMP permission decision cannot be delegated, the tool does not run.
+
+Each active model consumes quota. The first worker brings in a standby monitor that checks for stalls after roughly three minutes without progress. Ask for `@narrator` explicitly for shared progress summaries. Both observers use model requests when they wake. A finished team stays available for follow-ups. Reopening a saved session does not replay unfinished tool calls.
+
+<details>
+<summary>Isolate a worker in a separate copy</summary>
+
+Name the worker that needs a copy and the worker responsible for integration. Swarm uses a Git worktree when possible and a file copy otherwise. It does not automatically merge, commit, or push. Inspect retained copies at the reported path with `git status` and `git diff`, or compare files directly outside Git. Check for untracked files and commits that exist only in the copy.
+
+</details>
+
+## Privacy
+
+- **Local history:** Private messages can remain in agent history. They are not encrypted separately and may be included if you explicitly copy an agent's history.
+- **Shared feed:** The dashboard excludes private messages, raw errors, and tool transcripts. Keep credentials out of public posts. The server listens on `127.0.0.1` on a random port. Local applications with the private URL can read it.
+- **Exports:** Each saved team has separate `plan.json` and `view.json` files. Only validated PNG, JPEG, or WebP images inside that team's output directory can be shared, up to 8 MiB each and the 24 most recent distinct images.
+
+## License
+
+[MIT](LICENSE)

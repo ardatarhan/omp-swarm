@@ -1,4 +1,8 @@
-import { expect, test } from 'bun:test';
+import { afterEach, beforeEach, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { __saveDirsForTests, setAgentDir } from '@oh-my-pi/pi-utils/dirs';
 import * as zod from '@oh-my-pi/omptype/zod';
 import type { AgentContext, AgentMessage } from '@oh-my-pi/pi-agent-core';
 import type { AssistantMessage } from '@oh-my-pi/pi-ai';
@@ -7,6 +11,16 @@ import { Board, type Member } from '../src/board.ts';
 import { restrictedTools, type openWorker, type Worker, type WorkerOptions } from '../src/host.ts';
 import { WorkerPool } from '../src/pool.ts';
 import { Swarm } from '../src/swarm.ts';
+
+let restoreProfile: () => void;
+beforeEach(() => {
+  const reset = __saveDirsForTests();
+  const dir = mkdtempSync(join(tmpdir(), 'swarm-pool-'));
+  setAgentDir(dir);
+  writeFileSync(join(dir, 'swarm.json'), JSON.stringify({ models: { default: { codemode: true } } }));
+  restoreProfile = () => { reset(); rmSync(dir, { recursive: true, force: true }); };
+});
+afterEach(() => restoreProfile());
 
 type Request = {
   name: string; direct: boolean; text?: string; model: string; messages: AgentMessage[]; signal: AbortSignal;
@@ -39,7 +53,7 @@ function team(step: (request: Request) => Promise<void>) {
   const models = ['one', 'two'].map(id => ({ provider: 'p', id, contextWindow: 100000 }));
   const swarm = {
     board, active: true,
-    ctx: { cwd: process.cwd(), skills: [], models: { list: () => models }, model: models[0] },
+    ctx: { cwd: process.cwd(), skills: [], isProjectTrusted: () => false, models: { list: () => models }, model: models[0] },
     pi: { zod, getActiveTools: () => ['read', 'edit', 'bash'] },
     post: (...args: Parameters<Swarm['post']>) => board.post(args[0], args[1], args[2]).post,
     hubWork(name: string) { hubWork.push(name); },
@@ -68,6 +82,7 @@ function team(step: (request: Request) => Promise<void>) {
       subscribe(listener: typeof notify) { notify = listener; return () => { notify = undefined; }; },
       async setModelTemporary(next: typeof model) { model = next; },
       async compact() { compactions++; return { summary: 'prior', firstKeptEntryId: 'k', tokensBefore: 50000 }; },
+      requestCheckpointCompaction() { compactions++; },
       getActiveToolNames: () => opts.tools,
       getEvalBridgeToolNames: () => ['read', 'bash'],
       getToolForEvalBridge(tool: string) {
@@ -176,6 +191,72 @@ for (const boundary of ['swarm_wait', 'post_to_board', 'model', 'read_board', 'r
   });
 }
 
+test('open workers use the new language on later turns, including safe quota notifications', async () => {
+  const activities: string[] = [];
+  const errors: string[] = [];
+  const t = team(async r => {
+    activities.push(m.activity);
+    try { await r.invoke('checkpoint', { name: 'Özet' }); }
+    catch (error) { errors.push((error as Error).message); }
+    if (t.requests.length === 2) throw new Error('Usage limit reached RAW');
+  });
+  const m = t.add('ui');
+  t.board.languageMode = 'tr';
+  t.send(m);
+  await t.pool.idle(m.name);
+  t.board.languageMode = 'en';
+  t.send(m, 'Çalışıyor');
+  await t.pool.idle(m.name);
+  expect(activities).toEqual(['Çalışıyor', 'Working']);
+  expect(errors[0]).toMatch(/bulunamadı: Özet/);
+  expect(errors[1]).toMatch(/not found: Özet/i);
+  expect(t.requests[1].text).toContain('Çalışıyor');
+  expect(t.board.posts.at(-1)?.body).toMatch(/@coordinator .*quota/);
+  expect(JSON.stringify(t.board.posts)).not.toContain('RAW');
+  await t.pool.close();
+});
+
+test('a fallback that fails after a language change reports only the current safe quota message', async () => {
+  const t = team(async () => {
+    t.hosts.get('ui')!.session.setModelTemporary = async () => {
+      t.board.languageMode = 'en';
+      t.pool.refreshLanguage();
+      throw new Error('private model details');
+    };
+    throw new Error('Usage limit reached RAW');
+  });
+  const m = t.add('ui', { models: ['p/one', 'p/two'] });
+  t.board.languageMode = 'tr';
+  t.send(m);
+  await t.pool.idle(m.name);
+  expect(t.board.posts.at(-1)?.body).toMatch(/@coordinator .*quota/);
+  expect(JSON.stringify(t.board.posts)).not.toMatch(/RAW|private model details/);
+  await t.pool.close();
+});
+
+test('a language refresh changes live private activity, without journaling or revealing input', async () => {
+  const activities: string[] = [];
+  let saved = 0;
+  let refreshWrites = 0;
+  const t = team(async () => {
+    const prior = saved;
+    activities.push(m.activity);
+    t.board.languageMode = 'en';
+    t.pool.refreshLanguage();
+    activities.push(m.activity);
+    refreshWrites = saved - prior;
+  });
+  t.board.save = () => { saved++; };
+  const m = t.add('ui');
+  t.board.languageMode = 'tr';
+  t.pool.send(m, { kind: 'private', text: 'gizli' });
+  await t.pool.idle(m.name);
+  expect(activities).toEqual(['Özel tur', 'Private turn']);
+  expect(refreshWrites).toBe(0);
+  expect(t.board.posts).toEqual([]);
+  await t.pool.close();
+});
+
 test('a public Hub followup may read a post while the mailbox waits for its release', async () => {
   let page = '';
   const t = team(async r => {
@@ -230,10 +311,10 @@ test('private read_board pages advance independently from the shared member curs
   await t.pool.close();
 });
 
-test('batch keeps the child tool context needed by bash interception', async () => {
+test('codemode keeps the child tool context needed by bash interception', async () => {
   let error = '';
   const t = team(async r => {
-    try { await r.invoke('batch', { calls: [{ name: 'bash', args: { path: 'cat file' } }] }); }
+    try { await r.invoke('codemode', { code: `return tool('bash', {path:'cat file'})` }); }
     catch (e) { error = (e as Error).message; }
   });
   t.send(t.add('api', { codemode: true, tools: ['read', 'bash'] }));
@@ -335,6 +416,26 @@ test('an already admitted idle Hub turn restores the public leaf before the mail
   expect(t.requests.map(r => r.direct)).toEqual([false, true, false]);
   expect(JSON.stringify(t.requests.at(-1)!.messages)).not.toContain('private-77');
   expect(t.hubWork).toEqual(['ui']);
+  await t.pool.close();
+});
+
+test('a large public checkpoint with a final post requests maintenance without waking the worker', async () => {
+  const t = team(async r => {
+    const message = reply('');
+    message.usage.totalTokens = 210_000;
+    message.stopReason = 'toolUse';
+    message.content = [{ type: 'toolCall', name: 'post_to_board', id: 't', arguments: {} }];
+    r.emit(message);
+    await r.invoke('post_to_board', { message: 'Ready', status: 'done', wait: true,
+      checkpoint: { name: 'build', summary: 'All checks passed' } });
+  });
+  const m = t.add('build');
+  t.send(m);
+  await t.pool.idle(m.name);
+  expect(t.compactions).toBe(1);
+  expect(t.requests).toHaveLength(1);
+  expect(m).toMatchObject({ state: 'waiting', stage: 'done' });
+  expect(JSON.stringify(t.board.history.get(m.name))).toContain('All checks passed');
   await t.pool.close();
 });
 
@@ -509,21 +610,21 @@ test('inspection-only role tools use confined replacements and do not take a wri
   const opts = t.options.get(m.name)!;
   expect(opts.readOnly).toBe(true);
   expect(opts.guardedTools?.map(tool => tool.name)).toEqual(['read']);
-  expect(opts.customTools?.some(tool => tool.name === 'batch')).toBe(false);
+  expect(opts.customTools?.some(tool => tool.name === 'codemode')).toBe(false);
   await t.pool.close();
 });
 
-test('a denied batch call cannot run, even through a permissive child registry', async () => {
+test('a denied script call cannot run, even through a permissive child registry', async () => {
   const denied: string[] = [];
   const t = team(async r => {
-    const read = { name: 'read', args: { path: 'file' } };
-    for (const call of [{ name: 'bash', args: { path: 'file' } }, { name: 'read', args: {} }]) {
-      try { await r.invoke('batch', { calls: [read, call] }); } catch { denied.push(call.name); }
+    const read = `await tool('read', {path:'file'})`;
+    for (const [name, code] of [['bash', `await tool('bash', {path:'file'})`], ['read', `await tool('read', {})`]]) {
+      try { await r.invoke('codemode', { code }); } catch { denied.push(name); }
     }
-    try { await r.invoke('batch', { calls: [read] }, AbortSignal.abort()); }
+    try { await r.invoke('codemode', { code: read }, AbortSignal.abort()); }
     catch (error) { denied.push((error as Error).name); }
     // OMP's direct-call validator also normalizes a scalar path to a string.
-    await r.invoke('batch', { calls: [read, { name: 'read', args: { path: 5 } }] });
+    await r.invoke('codemode', { code: `${read}; return tool('read', {path:5})` });
   });
   t.send(t.add('ui', { codemode: true, readOnly: true, tools: ['read', 'bash'] }));
   await t.pool.idle('ui');
@@ -606,6 +707,7 @@ test('the SDK request hook blocks a third call during an incomplete-context retr
 
 test('second overflow pauses with a safe handoff after one compaction, no third request', async () => {
   const t = team(async r => {
+    if (!r.text) t.board.languageMode = 'en';
     const failure = 'prompt is too long: 210000 tokens > 200000 maximum RAW';
     r.emit(reply(failure, true));
     throw new Error(failure);
@@ -618,6 +720,7 @@ test('second overflow pauses with a safe handoff after one compaction, no third 
   expect(m.state).toBe('paused');
   expect(m.error).toContain('RAW');
   expect(t.board.posts.at(-1)).toMatchObject({ author: 'ui', stage: 'failed' });
+  expect(t.board.posts.at(-1)?.body).toMatch(/@coordinator .*new worker/);
   expect(JSON.stringify(t.board.posts)).not.toContain('RAW');
   await t.pool.close();
 });
@@ -702,7 +805,7 @@ test('private failure remains local and dormant, and a killed member cannot reop
   expect(t.requests).toHaveLength(1);
 });
 
-test('observers never inherit workspace tools, paths in the reel, skills or batch', async () => {
+test('observers never inherit workspace tools, paths in the reel, skills or codemode', async () => {
   let overview = '';
   const t = team(async r => { overview = await r.invoke('read_overview'); });
   const m = t.add('narrator', { narrator: true, tools: ['bash'], skills: ['private'], codemode: true });
@@ -713,7 +816,7 @@ test('observers never inherit workspace tools, paths in the reel, skills or batc
   const opts = t.options.get(m.name)!;
   expect(opts.tools).toEqual([]);
   expect(opts.skills).toEqual([]);
-  expect(opts.customTools?.map(tool => tool.name)).not.toContain('batch');
+  expect(opts.customTools?.map(tool => tool.name)).not.toContain('codemode');
   expect(t.pool.grantedTools(m.name)).toEqual(['read_board', 'read_overview', 'publish_overview', 'swarm_wait']);
   await t.pool.close();
 });

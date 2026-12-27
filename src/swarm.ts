@@ -1,4 +1,4 @@
-// Adapted from pi-swarm's coordinator (MIT, see LICENSE).
+// Adapted coordinator (MIT, see LICENSE).
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -6,10 +6,12 @@ import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { formatPost, observer, type Board, type BoardEvent, type Member, type Narration, type Post, type Stage } from './board.ts';
 import { canonical } from './claims.ts';
 import { admit, configured, describeLimits, describeRoles, loadConfig, missing, type MemberSettings } from './config.ts';
-import { restrictedTools, workerSettings } from './host.ts';
+import { externalTools } from './external.ts';
+import { requireSwarmHost, restrictedTools, workerSettings } from './host.ts';
 import { restore } from './journal.ts';
 import { createMonitor, createNarrator, publishOverview } from './observers.ts';
-import { buildOverview, isTurkish, nextStaleAt, overviewDir, setPlan, writeOverview, type Overview } from './overview.ts';
+import { buildOverview, nextStaleAt, overviewDir, setPlan, writeOverview, type Overview } from './overview.ts';
+import { observerBrief, t, type LanguageMode } from './language.ts';
 import { WorkerPool, workspaceAccess } from './pool.ts';
 import type { Command } from './tools.ts';
 import { removeCopy, sweepCopies, workingCopy, type CopyScope } from './workspace.ts';
@@ -51,8 +53,9 @@ export class Swarm {
   private switching?: string;
   private shutdown?: Promise<void>;
 
-  constructor(readonly pi: ExtensionAPI, public ctx: ExtensionContext) {
+  constructor(readonly pi: ExtensionAPI, public ctx: ExtensionContext, languageMode: LanguageMode = 'auto') {
     this.board = restore(pi, ctx);
+    this.board.languageMode = languageMode;
     this.sessionId = ctx.sessionManager.getSessionId();
     if (this.board.id) this.owner = { sessionId: this.sessionId, boardId: this.board.id };
     this.pool = new WorkerPool(this);
@@ -118,7 +121,7 @@ export class Swarm {
   private narrate() {
     if (this.switching === 'narrator' || !this.board.members.get('narrator')?.narrator) return;
     void this.requestNarration().catch(() => {
-      if (this.active) this.warn('Swarm narrator could not finish the update.');
+      if (this.active) this.warn(t(this.board.language, 'Swarm anlatıcısı güncellemeyi tamamlayamadı.', 'Swarm narrator could not finish the update.'));
     });
   }
 
@@ -142,6 +145,16 @@ export class Swarm {
     }
   }
 
+  setLanguage(mode: LanguageMode) {
+    const previous = this.board.language;
+    this.board.languageMode = mode;
+    if (this.board.language !== previous) {
+      this.pool.refreshLanguage();
+      this.refresh();
+      this.board.refresh();
+    }
+  }
+
   overview(): Overview {
     return this.snapshot ??= buildOverview(this.board);
   }
@@ -159,7 +172,8 @@ export class Swarm {
     } catch {
       this.snapshot = this.overviewDir = undefined;
       this.exportFailed = true;
-      this.warn('Swarm overview export disabled. Check the session directory permissions and overview size.');
+      this.warn(t(this.board.language, 'Genel bakış dışa aktarılamadı. Oturum klasörü izinlerini ve özet boyutunu kontrol edin.',
+        'Swarm overview export disabled. Check the session directory permissions and overview size.'));
     }
   }
 
@@ -216,7 +230,9 @@ export class Swarm {
     this.workVersion++;
     this.doneReports.clear();
     if (this.active) {
+      const previous = this.board.language;
       this.board.record({ type: 'dispatch', state: 'pending', goal });
+      if (this.board.language !== previous) this.pool.refreshLanguage();
       if (this.board.completed) this.board.record({ type: 'resume' });
       const lead = this.member(coordinator);
       Object.assign(lead, { brief: goal, model, stage: 'waiting' });
@@ -296,7 +312,8 @@ export class Swarm {
       } else if (!observer(name)) {
         const m = this.member(name);
         if (m.state === 'paused') {
-          this.warn(`@${name} is paused. Select a working model before resuming.`);
+          this.warn(t(this.board.language, `@${name} duraklatıldı. Devam etmek için çalışan bir model seçin.`,
+            `@${name} is paused. Select a working model before resuming.`));
           continue;
         }
         this.hubWork(name);
@@ -473,14 +490,14 @@ export class Swarm {
     const { name = '', count, brief, model, fork, readOnly, paths, workspace, integrator } = command;
     if (name === 'monitor') return 'Monitor is assigned automatically with the first worker.';
     const config = loadConfig(this.ctx);
+    requireSwarmHost(this.ctx, config, this.board.language);
     const access = this.access();
-    const tr = isTurkish(this.board.goal);
     if (name === 'narrator') {
       if (!this.allowNarrator) throw new Error('Only an explicit user request can enable the narrator.');
       if (this.board.members.has(name) || Object.keys(command).some(key => key !== 'action' && key !== 'name')) {
         throw new Error('Add the narrator once, with only action and name.');
       }
-      const m = this.makeMember(name, tr ? 'Ortak ilerlemeyi özetle.' : 'Summarize public progress.', configured(config.models, name, access));
+      const m = this.makeMember(name, observerBrief(this.board.language, name), configured(config.models, name, access));
       m.narrator = true;
       this.board.update(m);
       this.narrate();
@@ -503,6 +520,12 @@ export class Swarm {
       m.integrator = integrator;
       m.fork = fork;
       return m;
+    });
+    const parent = this.pi.getActiveTools();
+    const unavailable = workers.map(m => {
+      const { tools, writer } = workspaceAccess(m, parent);
+      for (const extra of externalTools(this.pi, this.ctx, m, !writer, config.extraTools)) tools.push(extra.name);
+      return missing(m, { tools, skills: access.skills });
     });
     const scope = workspace === 'copy' ? this.copyScope : undefined;
     const copies: string[] = [];
@@ -532,7 +555,7 @@ export class Swarm {
     }
     this.setTitle(command.title);
     if (batch.monitor) {
-      const brief = tr ? 'İlerleme durduğunda engeli bildir.' : 'Report a stall only when progress has stopped.';
+      const brief = observerBrief(this.board.language, 'monitor');
       this.board.update(this.makeMember('monitor', brief, batch.monitor));
     }
     for (const m of workers) {
@@ -540,14 +563,12 @@ export class Swarm {
       if (history?.length) this.board.record({ type: 'history', name: m.name, messages: history });
     }
     const lines: string[] = [];
-    const parent = this.pi.getActiveTools();
-    for (const m of workers) {
+    for (const [i, m] of workers.entries()) {
       this.hubWork(m.name);
       // Mentions in the brief describe handoffs; do not dispatch them as additional work.
       const { post, warnings } = this.board.post(coordinator, `@${m.name} ${brief}`, undefined, 'brief');
       this.pool.send(m, { kind: 'public', post });
-      const { tools } = workspaceAccess(m, parent);
-      lines.push(`Brief #${post.id} @${m.name}`, ...warnings, ...missing(m, { tools, skills: access.skills }));
+      lines.push(`Brief #${post.id} @${m.name}`, ...warnings, ...unavailable[i]);
     }
     return `${lines.join('\n')}\n${await this.status()}`;
   }

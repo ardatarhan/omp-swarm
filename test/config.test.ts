@@ -3,6 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { __saveDirsForTests, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { showConfig } from "../src/config-ui.ts";
 import {
   admit, configured, describeLimits, describeRoles, leastUsed, limitReached, loadConfig, mergeConfig,
   missing, narrow, roleConfig, type RoleModels,
@@ -18,7 +20,7 @@ test("only trusted .omp settings narrow the current OMP profile, and both files 
     const cwd = join(root, "project");
     const ctx = { cwd, isProjectTrusted: () => true };
     mkdirSync(join(cwd, ".omp"), { recursive: true });
-    expect(loadConfig(ctx)).toEqual({ models: {}, compactionModels: [], maxWorkers: 12 });
+    expect(loadConfig(ctx).models.reviewer.tools).toEqual(["read", "grep"]);
     const user = join(root, "swarm.json");
     const local = join(cwd, ".omp", "swarm.json");
     writeFileSync(user, JSON.stringify({ maxWorkers: 5, models: { ui: { tools: ["read"] } } }));
@@ -28,6 +30,9 @@ test("only trusted .omp settings narrow the current OMP profile, and both files 
     writeFileSync(user, JSON.stringify({ maxWorkers: 7 }));
     writeFileSync(local, JSON.stringify({ maxWorkers: 3 }));
     expect(loadConfig(ctx).maxWorkers).toBe(3);
+    writeFileSync(local, '{"language":"tr"}');
+    expect(() => loadConfig(ctx)).toThrow(/language/);
+    expect(loadConfig({ cwd, isProjectTrusted: () => false }).maxWorkers).toBe(7);
     for (const invalid of ["{", '{"models":{"ui":{"model":"no-provider"}}}', '{"maxWorkers":0}']) {
       writeFileSync(local, invalid);
       expect(() => loadConfig(ctx)).toThrow(/\.omp\/swarm\.json/);
@@ -49,6 +54,41 @@ test("invalid worker caps, role settings and typos fail closed in either layer",
     { models: { ui: { model: [] } } }, { models: { ui: { model: ["p/a", "p/ b"] } } },
     { models: { ui: { skills: [" "] } } }, { models: { ui: { tool: ["bash"] } } },
   ]) expect(() => mergeConfig({}, bad)).toThrow(/swarm\.json/);
+});
+
+test("only exact profile grants can be narrowed and reordered by the project", () => {
+  const profile = { extraTools: ["a", "b", "a"] };
+  expect(mergeConfig(profile).extraTools).toEqual(["a", "b"]);
+  expect(mergeConfig(profile, { extraTools: ["b", "c"] }).extraTools).toEqual(["b"]);
+  expect(mergeConfig(profile, { extraTools: ["b", "A", "a", "b"] }).extraTools).toEqual(["b", "a"]);
+  expect(mergeConfig(profile, { extraTools: [] }).extraTools).toEqual([]);
+  expect(mergeConfig({ extraTools: [] }, profile).extraTools).toEqual([]);
+  expect(mergeConfig({}, profile).extraTools).toEqual([]);
+  expect(mergeConfig().extraTools).toEqual([]);
+  for (const extraTools of ["a", [false], [""], [" a"], ["mcp__*"]]) {
+    expect(() => mergeConfig({ extraTools })).toThrow(/extraTools/);
+    expect(() => mergeConfig(profile, { extraTools })).toThrow(/extraTools/);
+  }
+});
+
+test("an explicitly empty or disjoint compaction list is not an absent override", () => {
+  expect(mergeConfig().compactionConfigured).toBeUndefined();
+  const empty = { compaction: { model: [] } };
+  const first = { compaction: { model: "p/a" } };
+  for (const config of [mergeConfig(empty), mergeConfig({}, empty), mergeConfig(first, { compaction: { model: "q/b" } })]) {
+    expect(config.compactionConfigured).toBe(true);
+    expect(config.compactionModels).toEqual([]);
+  }
+});
+
+test("the configuration display reports only effective grants and labels an explicit empty summary list", async () => {
+  const config = mergeConfig({ extraTools: ["one", "two"] }, { extraTools: ["two", "three"], compaction: { model: [] } });
+  let message = "";
+  const ctx = { mode: "print", ui: { notify(text: string) { message = text; } } } as unknown as ExtensionContext;
+  await showConfig(ctx, { config, language: "en", path: "profile", projectPath: "project" }, "en");
+  expect(message).toMatch(/extraTools:.*two/);
+  expect(message).not.toMatch(/\b(one|three)\b/);
+  expect(message).toMatch(/compaction\.model.*omp-swarm/);
 });
 
 test("the project cannot expand an empty ceiling or introduce new fallback models", () => {

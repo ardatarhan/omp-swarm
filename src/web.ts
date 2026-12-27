@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { createServer, type RequestListener, type ServerResponse } from 'node:http';
 import { observer, type Board, type Post } from './board.ts';
+import { t, type Language } from './language.ts';
 import { readFrame, type Overview } from './overview.ts';
 
 export type Source = { board: Board; overview(): Overview; overviewDir?: string };
@@ -25,13 +26,14 @@ const headers = {
 const closeHeaders = { ...headers, Connection: 'close' };
 
 // Apply this to derived titles, notes and captions too. Public prose is not a secret store.
-function publicText(text: string): string {
-  return text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+function textProjection(language: Language) {
+  const screenshot = t(language, '[Görüntü]', '[Screenshot]');
+  return (text: string) => text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
     .replace(/\r\n?/g, '\n').replace(/[^\S\n]+/g, ' ')
     .replace(/[\p{Cf}\p{Cc}]/gu, c => c === '\n' ? c : '')
     .replace(/```[\s\S]*?(?:```|$)/g, '[…]')
     .replace(/@coordinator\s+Paused:[\s\S]*/i, '@coordinator Paused')
-    .replace(/Screenshot:[^\n]*/gi, '[Görüntü]')
+    .replace(/Screenshot:[^\n]*/gi, screenshot)
     .replace(/^ *(?:\$ |(?:bash|sh|cmd|powershell) ).*/gim, '[…]')
     .replace(/([`"'])(?:[a-z][\w+.-]*:\/\/|file:|[a-z]:[\\/]|\\\\|\.{1,2}[\\/]|~?\/)[^\n]*?\1/gi, '[…]')
     // Unquoted file names may contain spaces; a word boundary isn't a safe end.
@@ -40,6 +42,7 @@ function publicText(text: string): string {
 }
 
 export function publicPosts(board: Board): PublicPost[] {
+  const publicText = textProjection(board.language);
   const start = Math.max(board.taskAfter, board.posts.length - 80);
   return board.posts.slice(start).map(({ id, author, body, time, to, stage }) => ({
     id, author: publicText(author), body: publicText(body).slice(0, 1000).replace(/[\ud800-\udbff]$/, ''),
@@ -49,6 +52,8 @@ export function publicPosts(board: Board): PublicPost[] {
 
 function snapshot(source: Source, frameUrl: (path: string, seq: number) => string) {
   const { board } = source;
+  const { language } = board;
+  const publicText = textProjection(language);
   const { view } = source.overview();
   const frames = view.reel.frames.map(({ path, caption, seq }) => ({
     url: frameUrl(path, seq), caption: publicText(caption), seq,
@@ -100,10 +105,10 @@ function snapshot(source: Source, frameUrl: (path: string, seq: number) => strin
     })),
     reel: { frames },
   };
-  return JSON.stringify({ view: projection, members, posts, edges: [...links.values()], meta });
+  return JSON.stringify({ language, view: projection, members, posts, edges: [...links.values()], meta });
 }
 
-async function listen(handler: RequestListener, port: number) {
+async function listen(handler: RequestListener, port: number, language: Language) {
   const server = createServer(handler);
   const listening = once(server, 'listening');
   server.listen(port, '127.0.0.1');
@@ -111,7 +116,7 @@ async function listen(handler: RequestListener, port: number) {
   const address = server.address();
   if (!address || typeof address === 'string') {
     server.close();
-    throw new Error('Yerel panel adresi alınamadı');
+    throw new Error(t(language, 'Yerel panel adresi alınamadı', 'Could not get the local dashboard address'));
   }
   return { server, port: address.port };
 }
@@ -185,7 +190,13 @@ export async function startWeb(source: Source, options: StartWebOptions = {}): P
     if (!Object.hasOwn(assets, route)) return res.writeHead(404, closeHeaders).end();
     const asset = assets[route];
     try {
-      const body = readFileSync(new URL(`../web/${asset[0]}`, import.meta.url));
+      const file = new URL(`../web/${asset[0]}`, import.meta.url);
+      const language = source.board.language;
+      const body = route ? readFileSync(file) : readFileSync(file, 'utf8')
+        .replace('{{language}}', language)
+        .replace('{{connecting}}', t(language, 'Bağlanıyor…', 'Connecting…'))
+        .replace('{{access}}', t(language, 'Salt okunur', 'Read-only'))
+        .replace('{{noscript}}', t(language, "Canlı panoyu görmek için JavaScript'i etkinleştir.", 'Enable JavaScript to see the live dashboard.'));
       res.writeHead(200, { ...closeHeaders, 'Content-Type': `${asset[1]}; charset=utf-8` }).end(body);
     } catch {
       res.writeHead(500, closeHeaders).end();
@@ -194,9 +205,9 @@ export async function startWeb(source: Source, options: StartWebOptions = {}): P
 
   const preferred = options.port && Number.isInteger(options.port) && options.port > 0 && options.port <= 65535
     ? options.port : 0;
-  const { server, port } = await listen(handleRequest, preferred).catch((error: NodeJS.ErrnoException) => {
+  const { server, port } = await listen(handleRequest, preferred, source.board.language).catch((error: NodeJS.ErrnoException) => {
     if (!preferred || (error.code !== 'EADDRINUSE' && error.code !== 'EACCES')) throw error;
-    return listen(handleRequest, 0);
+    return listen(handleRequest, 0, source.board.language);
   });
   host = `127.0.0.1:${port}`;
   server.unref();

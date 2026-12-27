@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { Settings, type ExtensionAPI, type ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { __saveDirsForTests, setAgentDir } from '@oh-my-pi/pi-utils/dirs';
 import { Swarm, canFinish } from '../src/swarm.ts';
+import { currentAssignment } from '../src/overview.ts';
 import type { BoardEvent, Member } from '../src/board.ts';
 
 const cleanup: (() => Promise<void>)[] = [];
@@ -77,6 +78,25 @@ test('R3: completion is valid only for the same assigned, idle, open work versio
   expect(canFinish(4, 4, 'assigned', 1, false)).toBe(false);
   expect(canFinish(4, 4, 'assigned', 0, true)).toBe(false);
   expect(canFinish(4, 4, 'assigned', 0, false)).toBe(true);
+});
+
+test('changing interface language refreshes the live overview without posting or waking agents', async () => {
+  const { swarm, board, branch, sent, add } = await fixture();
+  await add('ui');
+  const initial = swarm.overview().view;
+  const journalSize = branch.length;
+  const calls = sent.slice();
+  const updates: string[] = [];
+  board.subscribe(() => updates.push(swarm.overview().view.running_summary));
+  swarm.setLanguage('en');
+  expect(updates[0]).toContain('0/1 done');
+  expect(currentAssignment(board, board.members.get('monitor')!)).toContain('Report a stall');
+  expect(currentAssignment(board, board.members.get('ui')!)).toBe('Kontrol et');
+  expect(swarm.overview().view.goal).toEqual(initial.goal);
+  swarm.setLanguage('auto');
+  expect(updates[1]).toEqual(initial.running_summary);
+  expect(branch).toHaveLength(journalSize);
+  expect(sent).toEqual(calls);
 });
 
 test('every explicit goal resets assignment even when the previous team is still active', async () => {

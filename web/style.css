@@ -114,7 +114,7 @@ h1 { font-size: clamp(24px, 2.4vw, 33px); font-weight: 650; letter-spacing: -.04
 nav { border-bottom: 1px solid var(--line); gap: 24px; }
 nav button { font-weight: 570; color: var(--muted); padding: 10px 0; border-bottom: 2px solid transparent; }
 nav [aria-pressed=true] { color: var(--amber); border-color: var(--amber); }
-nav span { font: 11px var(--mono); color: var(--muted); margin-left: 4px; }
+nav button > :last-child { font: 11px var(--mono); color: var(--muted); margin-left: 4px; }
 .filters { margin: 12px 0 3px; }
 input, select { background: #111722; border: 1px solid var(--line); border-radius: 7px; padding: 7px 10px; min-width: 0; font-size: 13px; }
 input { flex: 1; }
@@ -186,7 +186,7 @@ dialog::backdrop { background: #03060cda; }
 @media (max-width: 560px) {
   :root { --pad: 12px; }
   .shell { width: calc(100% - 20px); margin: 10px auto; }
-  .origin, nav span { display: none; }
+  .origin, nav button > :last-child { display: none; }
   .topbar { gap: 7px; flex-wrap: wrap; }
   #pause { margin-left: auto; }
   .missionline { align-items: start; }

@@ -126,6 +126,16 @@ test('a final post delivers status and wait together; only a saved checkpoint an
   }
 });
 
+test('both checkpoint tools localize rejected empty names after Unicode normalization, before publishing', async () => {
+  let language: 'tr' | 'en' = 'tr';
+  const tools = workerTools(pi, 'worker', async () => { throw new Error('unexpected dispatch'); }, () => language);
+  const checkpoint = { name: '\ud800', summary: 'gizli' };
+  await expect(call(tools, 'checkpoint', checkpoint)).rejects.toThrow(/ad verin/);
+  language = 'en';
+  await expect(call(tools, 'post_to_board', { message: 'ready', checkpoint })).rejects.toThrow(/name/i);
+  await expect(call(tools, 'checkpoint', checkpoint)).rejects.toThrow(/name/i);
+});
+
 test('standalone and embedded checkpoint saves can be read by their trimmed name after journal replay', async () => {
   const tools = workerTools(pi, 'worker', async (name, args) =>
     name === 'checkpoint' ? checkpoint([], args).content[0].text : 'posted');

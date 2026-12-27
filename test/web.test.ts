@@ -126,6 +126,34 @@ test('dashboard serves only the loopback capability URL and same-origin read-onl
   expect(response.statusCode).toBe(403);
 });
 
+test('dashboard follows language changes without changing posts or exposing screenshot paths', async () => {
+  const { board, url, update } = await setup();
+  board.languageMode = 'en';
+  board.post('dev', '@qa İncele `Görüntü`\nScreenshot: /private/image-marker.png | caption-marker');
+  update();
+  const page = await (await fetch(url)).text();
+  expect(page).toContain('<html lang="en">');
+  expect(page).toContain('Connecting…');
+  expect(page).toContain('Read-only');
+  expect(page).not.toContain('Bağlanıyor');
+  const next = await subscribe(url);
+  const english = await next();
+  expect(english.language).toBe('en');
+  expect(english.posts[0].body).toBe('@qa İncele `Görüntü`\n[Screenshot]');
+  expect(JSON.stringify(english)).not.toContain('-marker');
+
+  board.languageMode = 'tr';
+  update();
+  const turkish = await next();
+  expect(turkish.language).toBe('tr');
+  expect(turkish.posts[0].body).toBe('@qa İncele `Görüntü`\n[Görüntü]');
+  expect(JSON.stringify(turkish)).not.toContain('-marker');
+  const reloaded = await (await fetch(url)).text();
+  expect(reloaded).toContain('<html lang="tr">');
+  expect(reloaded).toContain('Bağlanıyor…');
+  expect(reloaded).toContain('Salt okunur');
+});
+
 test('initial and live snapshots omit private state, commands, old posts and paths across the projection', async () => {
   const { board, url, update } = await setup();
   board.post('qa', '@dev old task', 'done');

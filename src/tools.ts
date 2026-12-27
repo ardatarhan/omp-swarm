@@ -2,6 +2,7 @@ import type { ZodLikeSchema } from '@oh-my-pi/omptype/zod';
 import type { CustomTool, ExtensionAPI, ToolDefinition } from '@oh-my-pi/pi-coding-agent';
 import { formatPost, stages } from './board.ts';
 import { checkpointAnchor, type Anchor } from './context.ts';
+import type { Language } from './language.ts';
 import type { Swarm } from './swarm.ts';
 
 type Zod = ExtensionAPI['zod'];
@@ -114,6 +115,7 @@ export function coordinatorTools(pi: ExtensionAPI, get: () => Swarm): ToolDefini
 export function workerTools(
   pi: ExtensionAPI, role: Role,
   invoke: (name: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<string>,
+  language?: () => Language,
 ): CustomTool[] {
   const z = pi.zod;
   function tool<Args extends Record<string, unknown>>(
@@ -153,10 +155,10 @@ export function workerTools(
     read,
     tool('post_to_board', `${postDescription} Include checkpoint to save a stage and wait:true to end this turn.`, z.object({
       ...postFields(z), checkpoint: stage.optional(), wait: z.boolean().optional(),
-    }).strict(), args => args.checkpoint && checkpointAnchor(args.checkpoint)),
+    }).strict(), args => args.checkpoint && checkpointAnchor(args.checkpoint, language?.())),
     wait,
     tool('checkpoint', 'Save a finished stage before older tool results are shortened. Pass only name to read, or no arguments to list.',
       stage.partial().refine(args => !args.summary || !!args.name, 'a checkpoint name when saving a summary'),
-      checkpointAnchor),
+      args => checkpointAnchor(args, language?.())),
   ];
 }

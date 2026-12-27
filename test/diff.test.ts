@@ -76,7 +76,7 @@ test('Git root, literal paths and staged/unstaged/untracked patches leave the in
   expect((await read('- yeni\nşey'))[0]).toMatchObject({ label: 'Untracked', patch: expect.stringContaining('+özel') });
   expect((await read('link'))[0].patch).toContain('+sub');
   const binary = (await read('binary'))[0].patch;
-  expect(binary).toMatch(/binary|ikili/i);
+  expect(binary).toContain('İkili dosya');
   expect(binary).not.toContain('hidden bytes');
   expect(await readFile(index)).toEqual(before);
 });
@@ -161,6 +161,25 @@ test('unborn Git branch works and the user sees a useful message outside Git', a
   let message = '';
   await openDiff({ mode: 'tui', cwd: await temp(), ui: { notify: (text: string) => { message = text; } } } as unknown as Parameters<typeof openDiff>[0]);
   expect(message).toMatch(/Git.*(depo|dizin)/i);
+});
+
+test('English Git errors and file labels preserve the original path and contents', async () => {
+  let message = '';
+  const ctx = { mode: 'tui', cwd: await temp(), ui: { notify: (text: string) => { message = text; } } } as unknown as Parameters<typeof openDiff>[0];
+  await openDiff(ctx, 'en');
+  expect(message).toContain('not a Git repository');
+  const { cwd, write } = await repo();
+  await write('örnek', 'Boş dosya\n');
+  const { files } = await listChanges(cwd);
+  const ready = Promise.withResolvers<void>();
+  const view = new DiffView(cwd, files, () => 10, () => ready.resolve(), () => {}, 'en');
+  const screen = () => plain(view.render(44).join('\n'));
+  expect(screen()).toContain('Changes · 1 file\n');
+  expect(screen()).toContain('örnek  · Untracked');
+  view.handleInput('\r');
+  await ready.promise;
+  expect(screen()).toContain('+ Boş dosya');
+  expect(screen()).toContain('Esc back');
 });
 
 test('diff navigation pages between files and back without emitting user control bytes', async () => {

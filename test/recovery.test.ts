@@ -7,7 +7,7 @@ import { continuation, failedResult, OverflowBudget, seedBranch, workerCompactio
 import { Limits, isThrottled, limitKind, retryAfterMs } from '../src/limits.ts';
 import {
   anchorOf, checkpoint, checkpointAnchor, CheckpointReminder, compactionOf, contextTokens, isOverflow,
-  recoverOverflow, summaryMessage, thin,
+  needsCheckpointCompaction, recoverOverflow, summaryMessage, thin,
 } from '../src/context.ts';
 
 const quota = '{"error":{"code":"1308","message":"Usage limit reached for 5 hour"}}';
@@ -131,6 +131,19 @@ test('only the failing worker can switch, in configured order among available, u
   expect(limits.fallback('a/one', ['c/ok', 'd/ok'], available, () => 'unauthorized')).toBeUndefined();
 });
 
+test('English pause reasons describe the effective cooldown and never echo provider details', () => {
+  const limits = new Limits();
+  const recover = (model: string, error: string) =>
+    limits.recover(model, undefined, () => true, `${error} secret-42`, undefined, 'en').reason;
+  expect(recover('a', quota)).toMatch(/quota/);
+  expect(recover('a', throttle)).toMatch(/quota/);
+  expect(recover('b', throttle)).toMatch(/busy/);
+  expect(recover('c', 'client_attestation_denied')).toMatch(/refused|rejected/);
+  const other = recover('d', 'malformed request');
+  expect(other).toMatch(/local/i);
+  expect(other).not.toContain('secret-42');
+});
+
 function assistant(id: string, name = 'read', tokens = 0): AssistantMessage {
   return {
     role: 'assistant', api: 'openai-completions', provider: 'mock', model: 'one', timestamp: 0,
@@ -161,6 +174,16 @@ test('only successful checkpoint and board tools save anchors, including across 
   expect(checkpoint(history, { name: 'one' }).content[0].text).toBe('new value');
   expect(() => checkpoint(history, { name: 'missing' })).toThrow();
   expect(() => checkpoint(history, { summary: 'missing name' })).toThrow();
+});
+
+test('checkpoint errors follow the selected language without rewriting names or saved summaries', () => {
+  const name = 'Çalışıyor';
+  expect(() => checkpoint([], { name }, 'en')).toThrow(/not found: Çalışıyor/i);
+  expect(() => checkpoint([], { name })).toThrow(/bulunamadı: Çalışıyor/);
+  expect(() => checkpoint([], { summary: 'özet' }, 'en')).toThrow(/name/i);
+  expect(() => checkpoint([], { name, summary: 'x'.repeat(24001) }, 'en')).toThrow(/24000 characters/);
+  const entry = { ...result('1', ''), toolName: 'checkpoint', ...checkpoint([], { name, summary: 'Sırada' }) };
+  expect(checkpoint([entry], { name }, 'en').content[0].text).toBe('Sırada');
 });
 
 test('checkpoint names never end with a split surrogate; oversized summaries fail instead of truncating', () => {
@@ -205,6 +228,19 @@ test('small results accumulate to 20K; same-batch results and failed checkpoints
   expect(JSON.stringify(visible[1])).not.toContain('x'.repeat(500));
   expect(visible[7]).toEqual(before[7]);
   expect(JSON.stringify(visible[5])).not.toContain('x'.repeat(201));
+});
+
+test('checkpoint compaction uses retained tokens, including a combined post and wait, above 200K only', () => {
+  const anchor = { ...saved('b'), content: [] };
+  const big = assistant('b', 'checkpoint', 200_001);
+  expect(needsCheckpointCompaction([assistant('b', 'checkpoint', 200_000), anchor])).toBe(false);
+  expect(needsCheckpointCompaction([big, anchor])).toBe(true);
+  expect(needsCheckpointCompaction([big, { ...anchor, isError: true }])).toBe(false);
+  expect(needsCheckpointCompaction([assistant('b', 'checkpoint', 199_999), anchor, result('c', 'same batch')])).toBe(true);
+  expect(needsCheckpointCompaction([big, anchor, assistant('c', 'read', 200_010), result('c', 'later turn')])).toBe(false);
+  expect(needsCheckpointCompaction([assistant('a'), result('a', 'x'.repeat(44_000)), big, anchor])).toBe(false);
+  const post = { ...anchor, toolName: 'post_to_board', content: [{ type: 'text' as const, text: 'Posted #7' }] };
+  expect(needsCheckpointCompaction([assistant('b', 'post_to_board', 199_998), post])).toBe(true);
 });
 
 test('usage already counts cached tokens, excludes failed turns and drops immediately when a checkpoint clears output', () => {

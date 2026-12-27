@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { Settings, z, type ExtensionAgentMessage, type ToolDefinition } from '@oh-my-pi/pi-coding-agent';
 import { lookup } from '@oh-my-pi/pi-coding-agent/config/registry';
 import { resolveApproval, resolveApprovalFromContext } from '@oh-my-pi/pi-coding-agent/tools/approval';
-import { allowed, hubMessage, hubResult, restrictedTools, retireWhenIdle, turnLimit, workerSettings } from '../src/host.ts';
+import { allowed, compatible, hubMessage, hubResult, restrictedTools, retireWhenIdle, turnLimit, workerSettings } from '../src/host.ts';
 
 test('ana oturumdan kapalı araç rol ile açılmaz', () => {
   expect(allowed(['read', 'edit', 'task'], ['read', 'task'], false)).toEqual(['read']);
@@ -102,6 +102,39 @@ test('pano araçları da ana oturum ve işçi yasaklarına uyar', () => {
   expect(selected.customTools.map(t => t.name)).toEqual(['swarm_wait']);
 });
 
+test('external grants cannot replace builtins, unlock writes for readers or override a local deny policy', () => {
+  const external = {
+    name: 'lookup', label: 'Lookup', description: 'Query', parameters: z.object({}),
+    async execute() { throw new Error('Not invoked during admission'); },
+  };
+  const denied = Settings.isolated({'tools.approval': {lookup: 'deny'}});
+  const open = Settings.isolated();
+  const adapter = { ...external, approval: 'read' as const, available: () => true };
+  const opts = { ...writer, tools: [], externalTools: [adapter, {...adapter, name: 'bash'}, {...adapter, name: 'swarm_wait'}] };
+  expect(restrictedTools(opts, open).toolNames).toEqual(['lookup']);
+  expect(restrictedTools(opts, open, workerSettings(open, denied, open.getCwd(), opts.externalTools)).toolNames).toEqual([]);
+  expect(restrictedTools(opts, denied, open).toolNames).toEqual([]);
+  const writerOnly = {...opts, readOnly: true, externalTools: [{...adapter, approval: 'exec' as const}]};
+  expect(restrictedTools(writerOnly, open).toolNames).toEqual([]);
+  const prompt = Settings.isolated({ 'tools.approval': { lookup: 'prompt' } });
+  expect(restrictedTools(opts, prompt, workerSettings(prompt, prompt, prompt.getCwd(), opts.externalTools)).toolNames).toEqual(['lookup']);
+  const write = Settings.isolated({ 'tools.approvalMode': 'write' });
+  const restricted = { ...writer, externalTools: [{ ...adapter, approval: 'write' as const }] };
+  expect(restrictedTools(restricted, write).toolNames).toContain('lookup');
+});
+
+test('turn admission removes workspace, script and external grants when the role or profile narrows', () => {
+  const settings = Settings.isolated();
+  const tool = { name: 'lookup', label: 'Lookup', description: 'Query', parameters: z.object({}),
+    approval: 'read' as const, available: () => true, async execute() { throw new Error('not called'); } };
+  let policy = { tools: ['read', 'edit', 'lookup'], codemode: true, extraTools: ['lookup'] };
+  const opts = { ...writer, policy: () => policy, customTools: [{ ...tool, name: 'codemode' }], externalTools: [tool] };
+  expect(restrictedTools(opts, settings).toolNames).toEqual(['read', 'edit', 'codemode', 'lookup']);
+  policy = { tools: ['read', 'edit', 'lookup'], codemode: false, extraTools: [] };
+  expect(restrictedTools(opts, settings).toolNames).toEqual(['read', 'edit']);
+  policy = { tools: [], codemode: false, extraTools: ['lookup'] };
+  expect(restrictedTools(opts, settings).toolNames).toEqual([]);
+});
 test('maliyet reddi ve zaman aşımı turu başarılı göstermez; kasıtlı bekleme korunur', () => {
   const refusal = {spent: 3, cap: 2, message: 'cost cap'};
   expect(turnLimit(undefined, refusal, undefined, false)?.message).toBe('cost cap');
@@ -116,6 +149,18 @@ test('sıradaki ileti için Hub ne boş sonuç ne de teslim onayı yayımlar', (
   expect(status).not.toMatch(/gizli-42|tamamlandı|teslim edildi|işlendi/i);
   expect(hubResult('private', 'gizli-42')).not.toContain('gizli-42');
   expect(hubResult('public', 'ortak sonuç')).toBe('ortak sonuç');
+});
+
+test('English Hub notices distinguish a queued handoff from completion without exposing private text', () => {
+  const queued = hubResult('queued', 'gizli-42', 'en');
+  expect(queued).toMatch(/queued/i);
+  expect(queued).not.toMatch(/gizli-42|completed|delivered/i);
+  const privateResult = hubResult('private', 'gizli-42', 'en');
+  expect(privateResult).toMatch(/private/i);
+  expect(privateResult).not.toContain('gizli-42');
+  expect(hubResult('public', 'Özel tur tamamlandı.', 'en')).toBe('Özel tur tamamlandı.');
+  expect(turnLimit(undefined, undefined, 0, false, 'en')?.message).toMatch(/timed out/i);
+  expect(compatible({} as Parameters<typeof compatible>[0], 'en')).toMatch(/cannot start.*Hub/i);
 });
 
 test('kayıt kapanırken kabul edilen Hub turu tamamlanmadan kayıt değişmez', async () => {

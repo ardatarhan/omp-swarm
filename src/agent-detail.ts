@@ -4,6 +4,7 @@ import { decodeKey } from '@oh-my-pi/pi-tui/driver/input/keys';
 import { stripControl } from '@oh-my-pi/pi-tui/text/sanitize';
 import { truncate, wrap } from '@oh-my-pi/pi-tui/text/width';
 import type { Board, BoardEvent, Member } from './board.ts';
+import { t, type Language } from './language.ts';
 import { currentAssignment } from './overview.ts';
 
 // Sanitize before applying our own styles, including when text came from Git.
@@ -22,9 +23,12 @@ const tones = {
 export function paint(tone: keyof typeof tones, text: string) {
   return `\x1b[38;2;${tones[tone]}m${text}\x1b[39m`;
 }
-const states = { working: '● çalışıyor', waiting: '○ bekliyor', paused: '! durakladı', killed: '× çıkarıldı' };
-export function status(state: Member['state']) {
-  return paint(state === 'working' ? 'blue' : state === 'paused' ? 'gold' : 'dim', states[state]);
+const states = {
+  tr: { working: '● çalışıyor', waiting: '○ bekliyor', paused: '! durakladı', killed: '× çıkarıldı' },
+  en: { working: '● working', waiting: '○ waiting', paused: '! paused', killed: '× removed' },
+};
+export function status(state: Member['state'], lang: Language = 'tr') {
+  return paint(state === 'working' ? 'blue' : state === 'paused' ? 'gold' : 'dim', states[lang][state]);
 }
 export function clamp(n: number, max: number) {
   return Math.max(0, Math.min(n, max));
@@ -45,9 +49,9 @@ export function keyPress(data: string) {
   return key;
 }
 
-function body(content: string | readonly { type: string; text?: string }[]) {
+function body(content: string | readonly { type: string; text?: string }[], lang: Language) {
   return clean(typeof content === 'string' ? content : content.flatMap(part =>
-    part.type === 'text' ? [part.text ?? ''] : part.type === 'image' ? ['[görsel]'] : [],
+    part.type === 'text' ? [part.text ?? ''] : part.type === 'image' ? [t(lang, '[görsel]', '[image]')] : [],
   ).join('\n'));
 }
 
@@ -61,7 +65,8 @@ type Step = {
 
 // Whitelist visible blocks only. Provider metadata and tool-result details are
 // never rendered, even in the local conversation. A result can arrive out of order.
-export function trajectory(messages: readonly AgentMessage[]) {
+export function trajectory(messages: readonly AgentMessage[], lang: Language = 'tr') {
+  const input = t(lang, 'Girdi', 'Input');
   const steps: Step[] = [];
   const calls = new Map<string, Step>();
   for (const message of messages) {
@@ -71,18 +76,18 @@ export function trajectory(messages: readonly AgentMessage[]) {
           const args = clean(Object.entries(part.arguments).map(([key, value]) =>
             `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`,
           ).join('\n'));
-          const step: Step = { kind: 'tool', label: flat(part.name), text: args, expanded: args && `Girdi\n${args}` };
+          const step: Step = { kind: 'tool', label: flat(part.name), text: args, expanded: args && `${input}\n${args}` };
           steps.push(step);
           calls.set(part.id, step);
         } else if (part.type === 'text' && part.text.trim()) {
           const text = clean(part.text);
-          steps.push({ kind: 'reply', label: 'Ajan', text, expanded: text });
+          steps.push({ kind: 'reply', label: t(lang, 'Ajan', 'Agent'), text, expanded: text });
         }
       }
     } else if (message.role === 'toolResult') {
-      const output = body(message.content);
+      const output = body(message.content, lang);
       const result = message.isError ? 'error' : 'ok';
-      const details = `${message.isError ? 'Hata' : 'Sonuç'}\n${output || '(metin yok)'}`;
+      const details = `${message.isError ? t(lang, 'Hata', 'Error') : t(lang, 'Sonuç', 'Result')}\n${output || t(lang, '(metin yok)', '(no text)')}`;
       const step = calls.get(message.toolCallId);
       if (step) {
         step.result = result;
@@ -90,8 +95,8 @@ export function trajectory(messages: readonly AgentMessage[]) {
         calls.delete(message.toolCallId);
       } else steps.push({ kind: 'tool', label: flat(message.toolName), text: output, expanded: details, result });
     } else if (message.role === 'user') {
-      const text = body(message.content);
-      if (text.trim()) steps.push({ kind: 'input', label: 'Girdi', text, expanded: text });
+      const text = body(message.content, lang);
+      if (text.trim()) steps.push({ kind: 'input', label: input, text, expanded: text });
     }
   }
   return steps;
@@ -140,12 +145,14 @@ export class AgentDetail {
   }
 
   render(width: number, height: number) {
+    const lang = this.board.language;
     const member = this.board.members.get(this.name);
     const main = this.name === 'coordinator' ? this.ctx?.sessionManager : undefined;
     const steps = trajectory(main ? main.getBranch().flatMap(e => e.type === 'message' ? [e.message] : [])
-      : this.board.history.get(this.name) ?? []);
+      : this.board.history.get(this.name) ?? [], lang);
     this.count = steps.length;
-    const header = [paint('accent', `Ajan › ${flat(this.name)}`)];
+    const count = `${steps.length} ${t(lang, 'adım', steps.length === 1 ? 'step' : 'steps')}`;
+    const header = [paint('accent', `${t(lang, 'Ajan', 'Agent')} › ${flat(this.name)}`)];
     if (member && height >= 5) {
       if (member.state === 'working') this.lastRun = undefined;
       else if (this.ctx && member.started !== this.lastRun?.started) {
@@ -153,26 +160,26 @@ export class AgentDetail {
       }
       const end = member.state === 'working' ? Date.now() : this.lastRun?.end;
       const seconds = end === undefined ? -1 : Math.floor((end - member.started) / 1000);
-      const elapsed = seconds >= 0 ? ` · ${seconds} sn` : '';
-      header.push(`${status(member.state)}${elapsed} · ${steps.length} adım · ${flat(member.model)} (${flat(member.level)})`);
+      const elapsed = seconds >= 0 ? ` · ${seconds}${t(lang, ' sn', 's')}` : '';
+      header.push(`${status(member.state, lang)}${elapsed} · ${count} · ${flat(member.model)} (${flat(member.level)})`);
     }
     const rows: Row[] = [];
     const paragraph = (text: string, step?: number) => {
       for (const line of wrap(text, Math.max(1, width - 4))) rows.push({ text: `  ${line}`, step });
     };
     if (main) rows.push({ text: paint('dim', `ID: ${flat(main.getSessionId())}`) });
-    rows.push({ text: paint('gold', 'Görev') });
-    paragraph(clean((member && currentAssignment(this.board, member)) || 'Kayıtlı atama yok.'));
-    if (member?.paths?.length) paragraph(`Dosyalar: ${flat(member.paths.join(', '))}`);
+    rows.push({ text: paint('gold', t(lang, 'Görev', 'Task')) });
+    paragraph(clean((member && currentAssignment(this.board, member)) || t(lang, 'Kayıtlı atama yok.', 'No assignment recorded.')));
+    if (member?.paths?.length) paragraph(`${t(lang, 'Dosyalar', 'Files')}: ${flat(member.paths.join(', '))}`);
     if (member?.activity) paragraph(clean(member.activity));
     if (member?.error) paragraph(paint('red', clean(member.error)));
-    rows.push({ text: paint('gold', 'Araçlar') });
+    rows.push({ text: paint('gold', t(lang, 'Araçlar', 'Tools')) });
     const granted = this.grants?.(this.name);
-    if (granted) paragraph(`Yetkili: ${flat(granted.join(', ')) || '—'}`);
+    if (granted) paragraph(`${t(lang, 'Yetkili', 'Allowed')}: ${flat(granted.join(', ')) || '—'}`);
     const used = new Set(steps.flatMap(step => step.kind === 'tool' ? [step.label] : []));
-    if (used.size || !granted) paragraph(`Kullanılan: ${flat([...used].join(', ')) || '—'}`);
-    rows.push({ text: paint('gold', `Yerel geçmiş · ${steps.length} adım`) });
-    if (!steps.length) rows.push({ text: paint('dim', 'Henüz kayıt yok.') });
+    if (used.size || !granted) paragraph(`${t(lang, 'Kullanılan', 'Used')}: ${flat([...used].join(', ')) || '—'}`);
+    rows.push({ text: paint('gold', `${t(lang, 'Yerel geçmiş', 'Local history')} · ${count}`) });
+    if (!steps.length) rows.push({ text: paint('dim', t(lang, 'Henüz kayıt yok.', 'No history yet.')) });
     for (const [step, item] of steps.entries()) {
       const open = this.expanded.has(step);
       const summary = item.text.replace(/\s+/g, ' ').trim();
@@ -190,7 +197,7 @@ export class AgentDetail {
       this.anchor = undefined;
     }
     this.rows = rows;
-    const footer = height >= 4 ? [paint('dim', '↑↓ kaydır · Enter aç · Ctrl+O tümü · Esc geri')] : [];
+    const footer = height >= 4 ? [paint('dim', t(lang, '↑↓ kaydır · Enter aç · Ctrl+O tümü · Esc geri', '↑↓ scroll · Enter toggle · Ctrl+O all · Esc back'))] : [];
     this.page = Math.max(1, height - header.length - footer.length - Number(height >= 9));
     this.line = clamp(this.line, rows.length - 1);
     this.start = clamp(Math.max(this.line - this.page + 1, Math.min(this.start, this.line)), rows.length - this.page);

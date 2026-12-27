@@ -1,9 +1,11 @@
 import type { ExtensionContext } from '@oh-my-pi/pi-coding-agent';
+import type { MouseEvent } from '@oh-my-pi/pi-tui/driver/contract';
 import { truncate, visibleWidth, wrap } from '@oh-my-pi/pi-tui/text/width';
 import { AgentDetail, clamp, clean, flat, keyPress, movement, paint, status } from './agent-detail.ts';
 import { beeFrameMs, beeName, beeSprite, graphicsSupported } from './bees.ts';
 import { observer, type Board, type Member, type Post } from './board.ts';
 import { openDiff } from './diff.ts';
+import { t, type Language } from './language.ts';
 import { buildOverview, type OverviewView } from './overview.ts';
 import type { Swarm } from './swarm.ts';
 
@@ -11,34 +13,49 @@ export function layout(width: number, height: number): 'focus' | 'columns' {
   return width < 54 || height < 14 ? 'focus' : 'columns';
 }
 
+const shortcuts = {
+  tr: '↑↓ seç  Tab panel  Enter ayrıntı  o ajan  p filtre  f takip  z büyüt  d diff  Esc geri',
+  en: '↑↓ select  Tab panel  Enter details  o agent  p filter  f follow  z zoom  d diff  Esc back',
+};
+const shortcutWidth = { tr: visibleWidth(shortcuts.tr), en: visibleWidth(shortcuts.en) };
+
 type Work = OverviewView['workstreams'][number];
 const stages = {
-  failed: [0, 'red', 'Hata'], blocked: [1, 'gold', 'Engel'], stale: [2, 'gold', 'Güncel değil'],
-  review: [3, 'accent', 'İncelemede'], active: [4, 'blue', 'Çalışıyor'], queued: [5, 'dim', 'Sırada'], done: [6, 'mint', 'Tamamlandı'],
+  failed: [0, 'red', 'Hata', 'Failed'], blocked: [1, 'gold', 'Engel', 'Blocked'], stale: [2, 'gold', 'Güncel değil', 'Stale'],
+  review: [3, 'accent', 'İncelemede', 'In review'], active: [4, 'blue', 'Çalışıyor', 'Working'],
+  queued: [5, 'dim', 'Sırada', 'Queued'], done: [6, 'mint', 'Tamamlandı', 'Complete'],
 } as const;
 function stage(work: Work) {
   return stages[work.stale ? 'stale' : work.state];
 }
-function progress(work: Work[]) {
+function progress(work: Work[], lang: Language) {
   let done = 0, blocked = 0;
   for (const item of work) {
     if (item.state === 'done') done++;
     else if (item.state === 'blocked' || item.state === 'failed') blocked++;
   }
-  return `${done}/${work.length} tamamlandı` + (blocked ? paint('gold', ` · ${blocked} engel`) : '');
+  return `${done}/${work.length} ${t(lang, 'tamamlandı', 'complete')}` +
+    (blocked ? paint('gold', ` · ${blocked} ${t(lang, 'engel', blocked === 1 ? 'blocker' : 'blockers')}`) : '');
+}
+function messageCount(board: Board) {
+  const count = board.posts.length;
+  return `${count} ${t(board.language, 'mesaj', count === 1 ? 'message' : 'messages')}`;
 }
 export function widget(board: Board, width: number): string {
   const { view } = buildOverview(board);
   const active = board.roster.filter(m => m.state === 'working');
-  const phase = board.done ? 'durduruldu' : board.completed ? 'tamamlandı' : `${active.length} çalışıyor`;
-  const summary = view.workstreams.length ? ` · ${progress(view.workstreams)}` : '';
-  return truncate(`${paint('gold', '♛ Swarm')}${summary} · ${phase} · ${board.posts.length} mesaj · /swarm board · ${flat(board.title)}`, width, '…');
+  const lang = board.language;
+  const phase = board.done ? t(lang, 'durduruldu', 'stopped') : board.completed ? t(lang, 'tamamlandı', 'complete')
+    : `${active.length} ${t(lang, 'çalışıyor', 'working')}`;
+  const summary = view.workstreams.length ? ` · ${progress(view.workstreams, lang)}` : '';
+  return truncate(`${paint('gold', '♛ Swarm')}${summary} · ${phase} · ${messageCount(board)} · /swarm board · ${flat(board.title)}`, width, '…');
 }
 
 function overviewRows(board: Board, view: OverviewView, width: number, budget: number, selected?: string) {
   const { workstreams, threads, goal, attention } = view;
   if (!workstreams.length || budget < 2) return [];
-  const rows = [paint('accent', 'Genel bakış') + ` · ${progress(workstreams)}`];
+  const lang = board.language;
+  const rows = [paint('accent', t(lang, 'Genel bakış', 'Overview')) + ` · ${progress(workstreams, lang)}`];
   const groups = board.plan ? threads.map(thread => ({ title: thread.title,
     items: workstreams.filter(item => thread.workstreams.includes(item.id)).sort((a, b) => stage(a)[0] - stage(b)[0]),
   })).filter(group => group.items.length) : workstreams.map(item => ({ title: item.title, items: [item] }));
@@ -55,7 +72,7 @@ function overviewRows(board: Board, view: OverviewView, width: number, budget: n
   if (groups.length > page) rows[0] += paint('dim', ` · ${start + 1}–${start + page}/${groups.length}`);
   for (const { title, items } of groups.slice(start, start + page)) {
     const lead = items[0];
-    const [, color, label] = stage(lead);
+    const [, color, tr, en] = stage(lead);
     const icon = lead.state === 'done' ? '✓' : lead.state === 'blocked' || lead.state === 'failed' ? '!' : '●';
     const bar = items.map(item => paint(stage(item)[1], '■')).join('') + ' '.repeat(largest - items.length);
     const score = `${items.filter(item => item.state === 'done').length}/${items.length}`.padEnd(scoreWidth);
@@ -63,7 +80,7 @@ function overviewRows(board: Board, view: OverviewView, width: number, budget: n
     const owner = lead.owners[0];
     const issue = attention.find(ask => ask.refs.some(ref => ref.member === owner));
     const seq = issue?.refs.find(ref => ref.seq)?.seq;
-    const badge = ` ${label}` + (seq ? ` #${seq}` : '');
+    const badge = ` ${t(lang, tr, en)}` + (seq ? ` #${seq}` : '');
     const name = truncate(flat(owner), Math.max(1, width - visibleWidth(prefix + badge)), '…');
     const detail = issue?.why || (lead.note && lead.note !== lead.state ? lead.note : '');
     const row = prefix + paint('accent', name) + paint(color, badge);
@@ -75,7 +92,7 @@ function overviewRows(board: Board, view: OverviewView, width: number, budget: n
   if (rows.length < budget && view.reel.frames.length) {
     const frames = view.reel.frames.slice(-2);
     const cell = Math.floor((width - 12) / frames.length);
-    rows.push('  Görsel  ' + frames.map(f => truncate(`#${f.seq} ${flat(f.caption)}`, cell, '…')).join(' → '));
+    rows.push(t(lang, '  Görsel  ', '  Images  ') + frames.map(f => truncate(`#${f.seq} ${flat(f.caption)}`, cell, '…')).join(' → '));
   }
   return rows;
 }
@@ -210,7 +227,7 @@ export class BoardView {
     this.invalidateOverview();
     this.animate(false);
     try {
-      await openDiff(ctx);
+      await openDiff(ctx, this.board.language);
     } finally {
       this.diff = false;
       this.invalidateOverview();
@@ -218,9 +235,19 @@ export class BoardView {
     }
   }
 
+  handleMouse({ action, button }: MouseEvent) {
+    if (this.diff || action !== 'press' || (button !== 'wheel-up' && button !== 'wheel-down')) return false;
+    // j/k move by one member; arrow keys move vertically by an entire card row.
+    this.handleKey(button === 'wheel-up' ? 'k' : 'j');
+    return true;
+  }
+
   handleInput(data: string) {
     const key = keyPress(data);
-    if (!key || this.diff) return;
+    if (key && !this.diff) this.handleKey(key);
+  }
+
+  private handleKey(key: string) {
     if (key === 'q' || key === 'ctrl+c') return this.options.close();
     if (this.conversation) {
       if (key === 'escape') this.conversation = undefined;
@@ -273,6 +300,7 @@ export class BoardView {
   }
 
   private team(members: Member[], width: number, budget: number, colors: Map<string, number>) {
+    const lang = this.board.language;
     const cards = this.options.graphics && width >= 30 && budget >= 4;
     const maxCols = cards ? Math.floor(width / 29) : 1;
     const count = Math.max(1, members.length);
@@ -292,9 +320,9 @@ export class BoardView {
       const id = flat(member.model.split('/').at(-1)!);
       const model = `${id} (${flat(member.level)})`;
       const last = this.board.posts.findLast(p => p.author === name);
-      const note = last ? `${last.stage === 'blocked' ? 'engel · ' : 'son mesaj '}#${last.id}` : '';
+      const note = last ? `${last.stage === 'blocked' ? t(lang, 'engel · ', 'blocked · ') : t(lang, 'son mesaj ', 'last post ')}#${last.id}` : '';
       if (!cards) {
-        rows.push(`${label}  ${status(state)}  ${paint('dim', model + (note ? ` · ${note}` : ''))}`);
+        rows.push(`${label}  ${status(state, lang)}  ${paint('dim', model + (note ? ` · ${note}` : ''))}`);
         continue;
       }
       const busy = !this.board.completed && state === 'working';
@@ -302,13 +330,13 @@ export class BoardView {
       const sprite = state !== 'killed' ? beeSprite(color, busy ? this.wing : 0) : undefined;
       const compactModel = [model, model.replace(/^claude-/, ''), id].find(value => visibleWidth(value) <= cell - 14)
         ?? id.replace(/^claude-/, '');
-      const text = [label, '  ' + status(state), paint('dim', `  ${compactModel}`), paint(last?.stage === 'blocked' ? 'gold' : 'dim', `  ${note}`)];
+      const text = [label, '  ' + status(state, lang), paint('dim', `  ${compactModel}`), paint(last?.stage === 'blocked' ? 'gold' : 'dim', `  ${note}`)];
       for (let row = 0; row < band; row++) {
         const at = band * Math.floor(i / cols) + row;
         rows[at] = (rows[at] ?? '') + (sprite?.[row] ?? ' '.repeat(12)) + truncate(text[row], cell - 12, '…', true);
       }
     }
-    if (!members.length) rows.push(paint('dim', '  Atama bekleniyor…'));
+    if (!members.length) rows.push(paint('dim', t(lang, '  Atama bekleniyor…', '  Waiting for assignments…')));
     return { rows, animated };
   }
 
@@ -334,10 +362,12 @@ export class BoardView {
     const leader = board.members.get('coordinator');
     const running = members.filter(m => m.state === 'working').length;
     const waiting = members.filter(m => m.state === 'waiting').length;
-    const follow = paint(this.follow ? 'mint' : 'dim', `[takip: ${this.follow ? 'açık' : 'kapalı'}]`);
-    const title = paint('accent', 'Swarm board') + `  ${flat(board.title || board.goal)}`;
-    const meta = paint('dim', `${board.members.size - killed} üye · ${board.posts.length} mesaj` +
-      (board.done ? ' · durduruldu' : board.completed ? ' · tamamlandı' : ''));
+    const lang = board.language;
+    const follow = paint(this.follow ? 'mint' : 'dim', this.follow ? t(lang, '[takip: açık]', '[follow: on]') : t(lang, '[takip: kapalı]', '[follow: off]'));
+    const title = paint('accent', t(lang, 'Swarm panosu', 'Swarm board')) + `  ${flat(board.title || board.goal)}`;
+    const count = board.members.size - killed;
+    const meta = paint('dim', `${count} ${t(lang, 'üye', count === 1 ? 'member' : 'members')} · ${messageCount(board)}` +
+      (board.done ? t(lang, ' · durduruldu', ' · stopped') : board.completed ? t(lang, ' · tamamlandı', ' · complete') : ''));
     const lines: string[] = [];
     let animated = false;
     if (height >= 4) {
@@ -353,8 +383,8 @@ export class BoardView {
         if (roomy) lines.push(meta);
       }
     }
-    const controls = w < 78 ? '↑↓ seç · Tab · Enter · o p f z · Esc' :
-      '↑↓ seç  Tab panel  Enter ayrıntı  o ajan  p filtre  f takip  z büyüt  d diff  Esc geri';
+    const controls = w >= shortcutWidth[lang] ? shortcuts[lang] :
+      t(lang, '↑↓ seç · Tab · Enter · o p f z d · Esc', '↑↓ select · Tab · Enter · o p f z d · Esc');
     const footer = height < 5 ? [] : [...(roomy ? [rule] : []), paint('dim', controls)];
     const section = (name: string, note: string, active: boolean) => {
       if (roomy) lines.push(rule);
@@ -376,8 +406,8 @@ export class BoardView {
       const budget = focus ? room : Math.max(1, room - (height >= 28 ? 5 : 2));
       const team = this.team(members, w, budget, colors);
       animated ||= team.animated;
-      const removed = killed ? ` · ${killed} çıkarıldı · x ${this.showKilled ? 'gizle' : 'göster'}` : '';
-      section('Ekip', `${running} çalışıyor · ${waiting} bekliyor${removed}`, pane === 'agents');
+      const removed = killed ? ` · ${killed} ${t(lang, 'çıkarıldı', 'removed')} · x ${this.showKilled ? t(lang, 'gizle', 'hide') : t(lang, 'göster', 'show')}` : '';
+      section(t(lang, 'Ekip', 'Team'), `${running} ${t(lang, 'çalışıyor', 'working')} · ${waiting} ${t(lang, 'bekliyor', 'waiting')}${removed}`, pane === 'agents');
       lines.push(...team.rows);
       room -= team.rows.length;
     }
@@ -387,7 +417,7 @@ export class BoardView {
       const start = windowStart(index, posts.length, size);
       const seen = posts.slice(start, start + size);
       const range = seen.length ? `${start + 1}–${start + seen.length} / ${posts.length}` : '0';
-      section('Mesajlar', range + (this.filter ? ` · @${flat(this.filter)}` : ''), pane === 'posts');
+      section(t(lang, 'Mesajlar', 'Messages'), range + (this.filter ? ` · @${flat(this.filter)}` : ''), pane === 'posts');
       const authorWidth = Math.min(w >= 60 ? 14 : 9, Math.max(1, Math.floor(w / 4)));
       for (const item of seen) {
         const active = item === post;
@@ -397,7 +427,7 @@ export class BoardView {
         const row = paint(active ? 'accent' : 'dim', stamp) + author + ' ' + messageText(flat(item.body));
         lines.push(active ? `\x1b[48;2;25;42;58m${truncate(row, w, '…', true)}\x1b[49m` : row);
       }
-      if (!seen.length) lines.push(paint('dim', '  Mesaj bekleniyor…'));
+      if (!seen.length) lines.push(paint('dim', t(lang, '  Mesaj bekleniyor…', '  Waiting for messages…')));
       room -= Math.max(1, seen.length);
     }
     if (showMessage) {
@@ -409,8 +439,8 @@ export class BoardView {
       this.scrollMax = Math.max(0, text.length - room);
       this.scroll = clamp(this.scroll, this.scrollMax);
       const range = this.scrollMax ? ` · ${this.scroll + 1}–${Math.min(text.length, this.scroll + room)} / ${text.length}` : '';
-      const label = post ? `#${post.id} · ${flat(post.author)} · ${clock(post)}${post.stage === 'blocked' ? ' · engel' : ''}${range}` : 'Seçim yok';
-      section('Mesaj', label, pane === 'message');
+      const label = post ? `#${post.id} · ${flat(post.author)} · ${clock(post)}${post.stage === 'blocked' ? t(lang, ' · engel', ' · blocked') : ''}${range}` : t(lang, 'Seçim yok', 'No selection');
+      section(t(lang, 'Mesaj', 'Message'), label, pane === 'message');
       for (const line of text.slice(this.scroll, this.scroll + room)) lines.push('  ' + messageText(line));
     }
     while (lines.length < height - footer.length) lines.push('');
@@ -418,12 +448,16 @@ export class BoardView {
   }
 }
 
-export async function openBoard(ctx: ExtensionContext, swarm: Swarm, focus?: 'agents'): Promise<void> {
-  if (ctx.mode !== 'tui') return ctx.ui.notify('Swarm panosu için etkileşimli terminal gerekir.', 'error');
+export async function openBoard(ctx: ExtensionContext, swarm: Swarm, focus?: 'agents', signal?: AbortSignal): Promise<void> {
+  if (ctx.mode !== 'tui') return ctx.ui.notify(t(swarm.board.language, 'Swarm panosu için etkileşimli terminal gerekir.', 'The Swarm board requires an interactive terminal.'), 'error');
   await ctx.ui.custom<void>((ui, _theme, _keys, done) => new BoardView(swarm.board, {
     get overviewDir() { return swarm.overviewDir; },
     grantedTools: name => swarm.grantedTools(name),
     ctx, focus, rows: () => ui.size().rows, refresh: () => ui.requestRender(), close: done,
     graphics: graphicsSupported(process.env),
-  }), { overlay: true, fullscreen: true });
+  }), {
+    overlay: true, fullscreen: true, signal,
+    // Stock OMP only forwards keys to row views. Leave alternate-screen scrolling to the terminal there.
+    mouse: 'supportsRowsMouse' in ctx.ui && ctx.ui.supportsRowsMouse ? 'click' : 'off',
+  });
 }

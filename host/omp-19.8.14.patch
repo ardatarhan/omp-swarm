@@ -1,0 +1,725 @@
+--- a/src/extensibility/extensions/render-types.ts
++++ b/src/extensibility/extensions/render-types.ts
+@@ -1,5 +1,6 @@
+ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+ import type { JSXNode } from "@oh-my-pi/pi-tui";
++import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
+ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+ import type { TspText } from "@oh-my-pi/pi-wire";
+ import type { TodoItem } from "../../tools/details/todo";
+@@ -22,6 +23,8 @@
+ 	isTranscriptBlockCompact?(): boolean;
+ 	/** In a `ctx.ui.custom` view: raw terminal input of each key and paste the view receives. */
+ 	handleInput?(data: string): void;
++	/** Terminal pointer input over a custom view's rows. True consumes the event and repaints. */
++	handleMouse?(mouse: MouseEvent): boolean;
+ 	/** Called once when the host drops the view (a closed overlay, a replaced widget). */
+ 	dispose?(): void;
+ }
+--- a/src/extensibility/extensions/runner.ts
++++ b/src/extensibility/extensions/runner.ts
+@@ -864,6 +864,8 @@
+ 	 * delegated native call sees the ordinary session tool context (ui, cwd, snapshot state, etc.).
+ 	 */
+ 	#nativeToolResolver?: (name: string) => { tool: AgentTool; makeContext: () => AgentToolContext } | undefined;
++	/** Bound by the owning SDK session, never by a tool registration. */
++	getExternalTool?: ExtensionContext["getExternalTool"];
+ 	#toolCallPreflight?: ToolCallPreflight;
+ 
+ 	/** Wires the native-tool resolver used by {@link invokeNativeTool}. */
+@@ -1648,9 +1650,11 @@
+ 						: keymap.keysFor(action),
+ 			),
+ 		);
+-		if (keybindings.length > 0) return { kind: "keybinding", keybindings };
+ 		// `getShortcuts` binds the last registration of a chord in any spelling; report that one.
+ 		const holder = this.extensions.findLast(ext => ext.path !== extensionPath && holds(ext.shortcuts.keys()));
++		if (keybindings.length > 0) {
++			return { kind: "keybinding", keybindings, ...(holder && { extensionPath: holder.path }) };
++		}
+ 		return holder ? { kind: "extension", extensionPath: holder.path } : undefined;
+ 	}
+ 
+@@ -2259,6 +2263,7 @@
+ 					}
+ 				: undefined,
+ 			startLive: this.#startLiveFn,
++			getExternalTool: this.getExternalTool,
+ 			startAsyncJob: jobHost ? (label, run, options) => startExtensionJob(jobHost, label, run, options) : undefined,
+ 			startAgent:
+ 				jobHost && agentAccess
+--- a/src/extensibility/extensions/types.ts
++++ b/src/extensibility/extensions/types.ts
+@@ -436,6 +436,8 @@
+ // and may be invoked from event handlers that have already taken the agent
+ // loop's lock — hooks intentionally cannot.
+ export interface ExtensionUIContext {
++	/** The TUI forwards mouse events to custom row views. */
++	readonly supportsRowsMouse?: boolean;
+ 	/** True when selector timeouts start only after the dialog is presented. */
+ 	timeoutStartsOnPresentation?: boolean;
+ 	/** True when pasteToEditor updates a local or remote composer; absent means unsupported. */
+@@ -1210,6 +1212,18 @@
+ 	 */
+ 	toolContext?: Pick<AgentToolContext, "ui" | "hasUI" | "toolCall">;
+ 	/**
++	 * Resolve an enabled external tool by exact registry name. The handle runs through this
++	 * session's validation, hooks and approvals; disabling or replacing the tool revokes it.
++	 * `source` is an opaque provenance key. An argument-dependent approval is not read-only.
++	 */
++	getExternalTool?(name: string): {
++		source: string;
++		readOnly: boolean;
++		tier: "read" | "write" | "exec";
++		isCurrent(): boolean;
++		execute(args: Record<string, unknown>, signal?: AbortSignal): Promise<AgentToolResult>;
++	} | undefined;
++	/**
+ 	 * Run the NATIVE built-in implementation of the tool this handler re-registered, with `params`,
+ 	 * and return its result. Lets a tool that re-registers a built-in (e.g. wrapping `write` to add
+ 	 * logging or a policy check) delegate to the original instead of reimplementing it — the native
+@@ -2199,7 +2213,7 @@
+  */
+ export type ShortcutConflict =
+ 	| { kind: "reserved" }
+-	| { kind: "keybinding"; keybindings: Keybinding[] }
++	| { kind: "keybinding"; keybindings: Keybinding[]; extensionPath?: string }
+ 	| { kind: "extension"; extensionPath: string };
+ 
+ /**
+--- a/src/extensibility/extensions/wrapper.ts
++++ b/src/extensibility/extensions/wrapper.ts
+@@ -74,6 +74,10 @@
+  */
+ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
+ 	declare name: string;
++	/** A registration may already have changed while the session still holds the old wrapper. */
++	matchesRegistration(entry: RegisteredTool): boolean {
++		return this.registeredTool === entry;
++	}
+ 	get description(): string {
+ 		const description = this.registeredTool.definition.description;
+ 		const guidance = this.runner.getNativeDelegationGuidance(this.name);
+@@ -237,6 +241,8 @@
+ 	declare parameters: TParameters;
+ 	declare label: string;
+ 	declare strict: boolean;
++	/** Forwarded by applyToolProxy only for extension adapters. */
++	declare matchesRegistration?: RegisteredToolAdapter["matchesRegistration"];
+ 	readonly #agent: ExtensionAgentIdentity | undefined;
+ 
+ 	constructor(
+@@ -418,7 +424,7 @@
+ 				// synthetic {actions,pendingSafetyChecks} event input (see toolEventArgs), so none applies.
+ 				if (applied.input !== undefined) {
+ 					replacementInputProvided = true;
+-					effectiveParams = applied.input as typeof params;
++					effectiveParams = (context?.externalTool?.validate(applied.input) ?? applied.input) as typeof params;
+ 				}
+ 			} catch (err) {
+ 				if (err instanceof Error) {
+@@ -683,6 +689,7 @@
+ 			result = await this.runner.runScoped(() =>
+ 				withFileMutationSession(this.runner.sessionId, () => {
+ 					signal?.throwIfAborted();
++					context?.externalTool?.assertActive();
+ 					return this.tool.execute(toolCallId, privateParams, signal, onUpdate, context);
+ 				}),
+ 			);
+--- a/src/modes/controllers/extension-ui-controller.ts
++++ b/src/modes/controllers/extension-ui-controller.ts
+@@ -271,6 +271,7 @@
+ 		const uiContext: ExtensionHostUIContext = {
+ 			timeoutStartsOnPresentation: true,
+ 			supportsEditor: true,
++			supportsRowsMouse: true,
+ 			select: (title, options, dialogOptions) => this.showCollabAwareSelector(title, options, dialogOptions),
+ 			searchSelect: (title, source, dialogOptions) => this.showSearchSelector(title, source, dialogOptions),
+ 			confirm: (title, message, dialogOptions) => this.showHookConfirm(title, message, dialogOptions),
+--- a/src/sdk.ts
++++ b/src/sdk.ts
+@@ -16,6 +16,7 @@
+ 	type StreamFn,
+ 	type ThinkingLevel,
+ 	telemetrySessionId,
++	validateAgentToolArguments,
+ 	wireModelKey,
+ } from "@oh-my-pi/pi-agent-core";
+ import type {
+@@ -45,6 +46,7 @@
+ import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
+ import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
+ import { markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
++import { isJsonSchemaValueValid, toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
+ import {
+ 	isRefusedTextToolCall,
+ 	textToolCallRefusal,
+@@ -213,7 +215,7 @@
+ import { mapPromptArguments, missingRequiredPromptArguments } from "./mcp/prompt-args";
+ import { scopeMCPManager } from "./mcp/server-scope";
+ import { MCP_CONNECTION_STATUS_EVENT_CHANNEL, type McpConnectionStatusEvent } from "./mcp/startup-events";
+-import { resolveMCPToolAlias } from "./mcp/tool-bridge";
++import { createMCPToolName, resolveMCPToolAlias } from "./mcp/tool-bridge";
+ import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memory-backend";
+ import { cfgMemoryBackend } from "./memory-backend/settings";
+ import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
+@@ -417,7 +419,7 @@
+ 	resolveToolCallIntent,
+ } from "./job-widgets";
+ import { createBrowserPrelude } from "./tools/browser/host-prelude";
+-import { isMCPToolName, normalizeToolNames, presentationOrder } from "./tools/builtin-names";
++import { isMCPToolName, normalizeClaudeCodeToolName, normalizeToolNames, presentationOrder } from "./tools/builtin-names";
+ import { createRatchetPrelude } from "./ratchet/prelude-definition";
+ import { createArchivePrelude } from "./archive/prelude-definition";
+ import { ToolContextStore, type ToolSecretBoundary } from "./tools/context";
+@@ -563,7 +565,7 @@
+ 	ovnfsCommand,
+ } from "./task/settings";
+ 
+-const NON_DEOBFUSCATED_TOOLS = new Set(["task", "ask", "report_issue"]);
++const NON_DEOBFUSCATED_TOOLS = new Set(["task", "ask", "report_issue", "codemode"]);
+ 
+ /**
+  * Security settings: each change applies at once, as a forced head fold, whatever the prompt cache
+@@ -673,7 +675,8 @@
+ 	const message = serverName
+ 		? `MCP server "${serverName}" is still connecting; tool "${name}" is not yet available. Retry after the MCP connection completes.`
+ 		: `MCP discovery is still in progress; tool "${name}" is not yet available. Retry after MCP connection completes.`;
+-	const tool: Tool & { mcpServerName?: string; mcpToolName?: string } = {
++	const tool: Tool & { mcpServerName?: string; mcpToolName?: string; pendingMcp: true } = {
++		pendingMcp: true,
+ 		name,
+ 		label,
+ 		description: `Pending MCP tool. ${message}`,
+@@ -3658,10 +3661,12 @@
+ 		// id, report it instead (see `thread/services/integrations`). `topLevelExtensions`
+ 		// and this session's own autoresearch/custom-tool factories stay with this session.
+ 		const rebindableInlineExtensionCount = options.extensions?.length ?? 0;
++		let autoresearchPath: string | undefined;
+ 		if (inlineExtensions.length > 0) {
+ 			for (let i = 0; i < inlineExtensions.length; i++) {
+ 				const factory = inlineExtensions[i];
+ 				const sourceId = `<inline-${nextInlineExtensionIndex++}>`;
++				if (factory === createAutoresearchExtension) autoresearchPath = sourceId;
+ 				const loaded = await loadExtensionFromFactory(factory, cwd, eventBus, extensionsResult.runtime, sourceId);
+ 				extensionsResult.extensions.push(loaded);
+ 				if (i < rebindableInlineExtensionCount) {
+@@ -6455,6 +6460,91 @@
+ 		});
+ 		hasSession = true;
+ 		session.seedHeadSignature();
++		// Resolve only the canonical, wrapped registry entry. Never activate a tool, follow a wire
++		// alias, or delegate through the native resolver (which inherits the caller's approval).
++		let externalCalls: AbortController | undefined;
++		if (agentKind === "main") {
++			extensionRunner.getExternalTool = name => {
++				const builtin = normalizeClaudeCodeToolName(name);
++				if (session.isDisposed || Object.hasOwn(BUILTIN_TOOLS, builtin) || Object.hasOwn(HIDDEN_TOOLS, builtin)) {
++					return undefined;
++				}
++				const tool = toolRegistry.get(name);
++				if (
++					!(tool instanceof ExtensionToolWrapper) ||
++					tool.name !== name ||
++					nativeToolsByName.has(name) ||
++					session.hasBuiltInTool(name) ||
++					session.hasRpcHostTool(name) ||
++					!session.getEnabledToolNames().includes(name)
++				) return undefined;
++
++				const managed = session.hasMCPManagerTool(name);
++				const registration = managed ? undefined : extensionRunner.getRegisteredTool(name);
++				if (!managed && (
++					!registration ||
++					registration.extensionPath === autoresearchPath ||
++					sdkCustomToolNames.has(name) ||
++					!tool.matchesRegistration?.(registration)
++				)) return undefined;
++				const mcp = tool as Tool & Pick<ToolDefinition, "mcpServerName" | "mcpToolName" | "mcpReadOnlyHint">;
++				const server = mcp.mcpServerName;
++				const original = mcp.mcpToolName;
++				const routed = isMCPToolName(name);
++				if (routed || managed || server !== undefined || original !== undefined) {
++					if (!server || !original || "pendingMcp" in tool || createMCPToolName(server, original) !== name) {
++						return undefined;
++					}
++				}
++				const extension = registration?.extensionPath;
++				const path = registration?.sourceInfo.path;
++				const currentTier = () => {
++					const approval = mcp.approval;
++					const tier = typeof approval === "string" ? approval : typeof approval === "object" ? approval.tier : "exec";
++					return tier === "read" && routed && mcp.mcpReadOnlyHint !== true ? "write" : tier;
++				};
++				const tier = currentTier();
++				const lifetime = (externalCalls ??= new AbortController()).signal;
++				const registered = () =>
++					!session.isDisposed && !lifetime.aborted && toolRegistry.get(name) === tool &&
++					session.hasMCPManagerTool(name) === managed &&
++					(managed || extensionRunner.getRegisteredTool(name) === registration) &&
++					registration?.extensionPath === extension && registration?.sourceInfo.path === path &&
++					mcp.mcpServerName === server && mcp.mcpToolName === original && currentTier() === tier;
++				const assertActive = () => {
++					lifetime.throwIfAborted();
++					if (!registered()) throw new Error(`External tool "${name}" is no longer available`);
++					// The eval bridge decorates enabled tools with the live ACP permission gate.
++					const executable = session.getToolForEvalBridge(name);
++					if (!executable || executable.name !== name) throw new Error(`External tool "${name}" is unavailable`);
++					return executable;
++				};
++				return {
++					source: JSON.stringify([extension, path, server, original]),
++					readOnly: tier === "read",
++					tier,
++					isCurrent: () => registered() && session.getEnabledToolNames().includes(name),
++					async execute(args, signal) {
++						signal?.throwIfAborted();
++						const executable = assertActive();
++						const id = `call_${Snowflake.next()}`;
++						const validate = (input: Record<string, unknown>) => {
++							// Programmatic calls and hook rewrites must not rely on LLM argument repair
++							// (e.g. substituting a lone unknown property for a missing required key).
++							if (!isJsonSchemaValueValid(toolWireSchema(tool), input)) {
++								throw new Error(`Invalid arguments for external tool "${name}"`);
++							}
++							return validateAgentToolArguments(tool, { type: "toolCall", id, name, arguments: input }, "payload");
++						};
++						const context = toolContextStore.getContext();
++						context.parentToolCallId = `external:${id}`;
++						context.externalTool = { validate, assertActive };
++						const combined = signal ? AbortSignal.any([signal, lifetime]) : lifetime;
++						return executable.execute(id, validate(args), combined, undefined, context);
++					},
++				};
++			};
++		}
+ 		// The session now owns its cost gate; the interactive TUI starts compression after its first frame.
+ 		if (options.deferHintCompression !== true) session.startHintCompression();
+ 		credentialNoticeSession = session;
+@@ -6468,6 +6558,8 @@
+ 		// what a call still in flight records into it, until a collection its
+ 		// small JS wrapper never triggers.
+ 		session.registerSessionChangeCallback(() => {
++			externalCalls?.abort();
++			externalCalls = undefined;
+ 			toolSession.state?.editStore?.close();
+ 			toolSession.state = new ToolConversationState();
+ 		});
+@@ -6971,6 +7063,7 @@
+ 					// begins — the lifecycle await below opens an async gap before
+ 					// AgentSession.dispose() would otherwise set its guards.
+ 					session.beginDispose();
++					externalCalls?.abort();
+ 					if (agentKind === "main") {
+ 						// Top-level teardown owns the global agent lifecycle: park timers,
+ 						// adopted subagent sessions, revivers. Tear it down while shared
+--- a/src/session/agent-session.ts
++++ b/src/session/agent-session.ts
+@@ -9765,6 +9765,11 @@
+ 		return this.#tools.getToolForEvalBridge(name);
+ 	}
+ 
++	/** Fresh native context for a nested call on this session's enabled tool slate. */
++	getProgrammaticToolContext(): AgentToolContext | undefined {
++		return this.#sideToolContext?.();
++	}
++
+ 	/** Names currently authorized through the eval bridge. */
+ 	getEvalBridgeToolNames(): string[] {
+ 		return this.#tools.getEvalBridgeToolNames();
+@@ -10194,6 +10199,16 @@
+ 		return this.#inLogContext(() => this.#maintenance.compactSpotlight(query, opts));
+ 	}
+ 
++	/** Limit this session's summaries to exact provider/model IDs in order, then its live model. */
++	setCompactionModelOrder(ids: readonly string[]): void {
++		this.#maintenance.setCompactionModelOrder(ids);
++	}
++
++	/** Request one summary after the current tool batch, without starting another turn. */
++	requestCheckpointCompaction(): void {
++		this.#maintenance.requestCheckpointCompaction();
++	}
++
+ 	/** Compact the active session history. */
+ 	compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
+ 		if (this.#collabReplica) return Promise.reject(new CollabReplicaTurnError());
+--- a/src/session/session-maintenance.ts
++++ b/src/session/session-maintenance.ts
+@@ -102,6 +102,7 @@
+ import type { MemoryBackendOperationContext } from "../memory-backend/types";
+ import { customMessageEntryMessage } from "./transcript/transcript-entry";
+ import { computeNonMessageTokens, type NonMessageTokenSource } from "./context-usage";
++import { CostCapError } from "./cost-gate";
+ import { createPlanReadMatcher } from "../plan-mode/plan-protection";
+ import { isCompleteReadResult } from "../tools/read-supersede";
+ import { concreteThinkingLevel, toReasoningEffort } from "../thinking/levels";
+@@ -829,6 +830,19 @@
+ 
+ /** Owns compaction, pruning, shake, promotion, and automatic context maintenance. */
+ export class SessionMaintenance {
++	#compactionModelOrder: readonly string[] | undefined;
++	#checkpointCompactionRequested = false;
++	#checkpointHandled = false;
++
++	setCompactionModelOrder(ids: readonly string[]): void {
++		this.cancelSpeculation();
++		this.#compactionModelOrder = [...new Set(ids)];
++	}
++
++	requestCheckpointCompaction(): void {
++		this.#checkpointCompactionRequested = true;
++	}
++
+ 	#compactionAbortController: AbortController | undefined;
+ 	/** Resolves after an active manual compaction has reconnected the agent subscription. */
+ 	#manualCompactionCleanup: Promise<void> | undefined;
+@@ -936,6 +950,16 @@
+ 	 */
+ 	get #compactionSettings(): CompactionSettings {
+ 		const settings = resolveModelCompactionSettings(this.#host.settings, this.#model);
++		// Only the portable summary path honors an ordered model list. Native remote, handoff and
++		// smolscan can choose their own transport or model before that list is ever consulted.
++		if (this.#compactionModelOrder) {
++			return {
++				...settings,
++				methodOrder: settings.methodOrder.length ? ["soft"] : [],
++				idleMethodOrder: settings.idleMethodOrder.filter(method => method === "soft"),
++				experimentalContextManagement: false,
++			};
++		}
+ 		const order = resolveCompactionMethodOrder(settings.methodOrder);
+ 		const model = this.#model;
+ 		if (!model || !order.includes("remote")) return settings;
+@@ -1015,6 +1039,7 @@
+ 	 * truncated tool calls (the agent loop never runs them).
+ 	 */
+ 	noteAssistantTurn(message: AssistantMessage): void {
++		this.#checkpointHandled = false;
+ 		if (message.stopReason === "error" || message.stopReason === "aborted") return;
+ 		if (message.stopReason === "length" && message.content.some(block => block.type === "toolCall")) return;
+ 		if (!assistantTurnDelivered(message)) return;
+@@ -1650,6 +1675,9 @@
+ 	): Promise<CompactionResult> {
+ 		const ownsCompactionController = retryController === undefined;
+ 		const compactMode = options?.mode ? findCompactMode(options.mode) : undefined;
++		if (this.#compactionModelOrder && compactMode && compactMode.name !== "soft") {
++			throw new Error("This session's compaction model order requires soft compaction.");
++		}
+ 		const background = compactMode?.background === true;
+ 		if (
+ 			(this.#compactionAbortController && this.#compactionAbortController !== retryController) ||
+@@ -1789,7 +1817,8 @@
+ 			// order that omits it. `/compact <mode>` keeps its pinned chain.
+ 			methods = modeOrder || order.includes("soft") ? order : [...order, "soft"];
+ 			// One handoff request instead of a summary of history the reader cannot hold, even outside `methodOrder`.
+-			const handoffForReader = !compactMode && !!readerModel && this.overrunsNativeCompaction(readerModel);
++			const handoffForReader =
++				!this.#compactionModelOrder && !compactMode && !!readerModel && this.overrunsNativeCompaction(readerModel);
+ 			if (handoffForReader) methods = ["handoff", ...methods.filter(method => method !== "handoff")];
+ 			const explicitSnapcompact = compactMode?.name === "snapcompact";
+ 			const explicitSpotlight = compactMode?.name === "spotlight";
+@@ -2746,6 +2775,7 @@
+ 	 * cleanup barrier. The barrier resolves only after its agent subscription reconnects.
+ 	 */
+ 	abortCompaction(reason?: unknown): Promise<void> | undefined {
++		this.#checkpointCompactionRequested = false;
+ 		this.#compactionAbortController?.abort(reason);
+ 		this.#autoCompactionAbortController?.abort(reason);
+ 		this.cancelSpeculation();
+@@ -2842,6 +2872,7 @@
+ 
+ 	/** Cancel only automatic maintenance while preserving a manual compaction. */
+ 	abortAutomaticCompaction(): void {
++		this.#checkpointCompactionRequested = false;
+ 		this.#autoCompactionAbortController?.abort();
+ 	}
+ 
+@@ -3540,6 +3571,7 @@
+ 		);
+ 		if (evalStateContext) this.#host.sessionManager.appendMessage(evalStateContext);
+ 		// A committed compaction starts a new cycle; failed methods get a fresh try.
++		this.#checkpointCompactionRequested = false;
+ 		this.#failedSpeculations = undefined;
+ 		this.#modelBeforeSwitch = undefined;
+ 		this.#coldCompactionSuppressed = undefined;
+@@ -3743,6 +3775,8 @@
+ 
+ 	/** Reset transient model-switch and cancellation state after a session or branch switch. */
+ 	resetColdCompactionState(): void {
++		this.#checkpointCompactionRequested = false;
++		this.#checkpointHandled = false;
+ 		this.#modelBeforeSwitch = undefined;
+ 		this.#coldCompactionSuppressed = undefined;
+ 	}
+@@ -4047,6 +4081,26 @@
+ 				ready.fail(error);
+ 			}
+ 		}
++		// The checkpoint may also park the worker. Consume it before the willContinue guard:
++		// its tool results are paired now, and neither a manual abort nor a wake is needed.
++		if (this.#checkpointCompactionRequested && context) {
++			if (!(await this.#host.persistTurnMessagesForMidRunCompaction(context))) return;
++			if (signal?.aborted || this.#host.isDisposed() || !this.#checkpointCompactionRequested) return;
++			this.#checkpointCompactionRequested = false;
++			// The post-turn listener receives a snapshot, not context.message itself.
++			// noteAssistantTurn clears this flag at the next assistant boundary.
++			this.#checkpointHandled = true;
++			if (this.isCompacting || this.isBackgroundCompacting) return;
++			await this.runAutoCompaction("threshold", false, {
++				checkpoint: { signal },
++				methodsOverride: ["soft"],
++				suppressContinuation: true,
++				phase: "mid_turn",
++				detachPostCommit: true,
++			});
++			if (!signal?.aborted) this.#replaceActiveMessages(activeMessages);
++			return;
++		}
+ 		// A user submission queued behind this turn goes out next, from a stop boundary too, so it gets what a typed
+ 		// prompt gets before its request: the pass its composer chip previews, then the threshold check.
+ 		const submission = this.#queuedSubmissionQuery(context);
+@@ -4779,6 +4833,9 @@
+ 			return COMPACTION_CHECK_NONE;
+ 		}
+ 
++		// A parked checkpoint already attempted this boundary, even if every candidate failed.
++		if (this.#checkpointHandled) return COMPACTION_CHECK_NONE;
++
+ 		// Stale-result pass runs every turn, before any threshold gating: it is
+ 		// cheap (bails when no candidate) and independent of the compaction
+ 		// setting.
+@@ -4980,7 +5037,6 @@
+ 		// and compact with the window this session's settings select.
+ 		const registry = this.#host.modelRegistry;
+ 		const settings = this.#host.settings;
+-		availableModels = availableModels.map(model => registry.fitContextWindow(model, settings));
+ 		const candidates: Model[] = [];
+ 		const seen = new Set<string>();
+ 		const activeProvider = this.#model?.provider;
+@@ -5001,6 +5057,22 @@
+ 			candidates.push(model);
+ 		};
+ 
++		if (this.#compactionModelOrder) {
++			const live = this.#model;
++			for (const selector of this.#compactionModelOrder) {
++				const slash = selector.indexOf("/");
++				if (slash < 1) continue;
++				const provider = selector.slice(0, slash);
++				const id = selector.slice(slash + 1);
++				if (live?.provider === provider && live.id === id) continue;
++				const candidate = availableModels.find(model => model.provider === provider && model.id === id);
++				if (candidate) addCandidate(registry.fitContextWindow(candidate, settings));
++			}
++			addCandidate(live);
++			return candidates;
++		}
++
++		availableModels = availableModels.map(model => registry.fitContextWindow(model, settings));
+ 		if (preferredModel) {
+ 			addCandidate(resolveCompactionConfiguredTarget(preferredModel, availableModels));
+ 		}
+@@ -5057,7 +5129,8 @@
+ 		signal: AbortSignal,
+ 	): Promise<(messages: AgentMessage[]) => Message[]> {
+ 		const describeFor = this.#host.imageDescriptionModel(candidate);
+-		if (describeFor) {
++		// Keep cached descriptions, but don't dispatch an extra @vision or chat-role request outside the order.
++		if (describeFor && !this.#compactionModelOrder) {
+ 			await this.#host.prepareImageDescriptions(
+ 				[...preparation.messagesToSummarize, ...preparation.turnPrefixMessages],
+ 				describeFor,
+@@ -5091,8 +5164,14 @@
+ 						onAttempt(message);
+ 					};
+ 
++		let summaryFailure: unknown;
+ 		for (const candidate of candidates) {
+-			const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
++			if (this.#compactionModelOrder) signal.throwIfAborted();
++			const apiKey = await this.#host.modelRegistry.getApiKey(
++				candidate,
++				this.#host.sessionId(),
++				this.#compactionModelOrder ? { signal } : undefined,
++			);
+ 			if (!apiKey) continue;
+ 			throwIfNativeCompactionFailureBlocks(nativeCompactionFailure, candidate, preparation.settings);
+ 
+@@ -5124,6 +5203,7 @@
+ 							const message = await stream.result();
+ 							// One call per provider attempt, so a retried or failed one is billed too.
+ 							journal?.(message);
++							this.#checkSummaryResponse(message);
+ 							return message;
+ 						},
+ 						onRemoteUsage: journal,
+@@ -5131,6 +5211,17 @@
+ 				);
+ 			} catch (error) {
+ 				const id = AIError.classify(error instanceof NativeCompactionError ? error.cause : error, candidate.api);
++				if (this.#compactionModelOrder) {
++					if (
++						signal.aborted ||
++						AIError.is(id, AIError.Flag.Abort) ||
++						error instanceof CompactionCancelledError ||
++						error instanceof CostCapError ||
++						error instanceof NativeCompactionError
++					) throw error;
++					summaryFailure = error;
++					continue;
++				}
+ 				if (AIError.is(id, AIError.Flag.AuthFailed)) continue;
+ 				if (error instanceof NativeCompactionError) {
+ 					nativeCompactionFailure ??= { error, provider: candidate.provider };
+@@ -5141,9 +5232,17 @@
+ 		}
+ 
+ 		if (nativeCompactionFailure) throw nativeCompactionFailure.error;
++		if (summaryFailure) throw summaryFailure;
+ 		throw this.#buildCompactionAuthError();
+ 	}
+ 
++	#checkSummaryResponse(message: AssistantMessage): void {
++		if (!this.#compactionModelOrder || message.stopReason === "error" || message.stopReason === "aborted") return;
++		if (!message.content.some(block => block.type === "text" && block.text.trim())) {
++			throw new Error("Compaction model returned no summary text");
++		}
++	}
++
+ 	/** compact() options shared by the manual and auto summarization calls on `candidate`. */
+ 	#sessionSummaryOptions(
+ 		candidate: Model,
+@@ -6942,6 +7041,8 @@
+ 			 * configured order, with no fallback to another method if the commit fails.
+ 			 */
+ 			bridgeSpeculation?: ArmedSpeculation;
++			/** An explicit checkpoint is independent of automatic thresholds and ends with the tool turn. */
++			checkpoint?: { signal: AbortSignal | undefined };
+ 			/** Explicit ordered methods overriding `methodOrder` / `idleMethodOrder` for this pass. */
+ 			methodsOverride?: CompactionMethod[];
+ 			/** Followup query forwarded to query-aware methods (`spotlight`, `smolscan`). */
+@@ -6956,7 +7057,7 @@
+ 		// An explicit model-requested rollover bypasses the Auto-Compact toggle;
+ 		// automatic threshold rollover stays gated exactly as before.
+ 		const explicitNewContextRequest = options.explicitNewContextRequest === true;
+-		if (reason !== "idle" && !compactionSettings.enabled && !explicitNewContextRequest) {
++		if (reason !== "idle" && !compactionSettings.enabled && !explicitNewContextRequest && !options.checkpoint) {
+ 			return COMPACTION_CHECK_NONE;
+ 		}
+ 		// Every threshold caller and strategy goes through here, so the fixed-context gate lives here once.
+@@ -6976,8 +7077,9 @@
+ 		// were being persisted), drop the stale request rather than fall through
+ 		// to ordinary summary compaction: no summary-provider request was agreed.
+ 		if (explicitNewContextRequest) return COMPACTION_CHECK_NONE;
++		const override = options.methodsOverride;
+ 		const methods =
+-			options.methodsOverride ??
++			(this.#compactionModelOrder ? override?.filter(method => method === "soft") : override) ??
+ 			resolveCompactionMethodOrder(
+ 				reason === "idle" ? compactionSettings.idleMethodOrder : compactionSettings.methodOrder,
+ 			);
+@@ -7184,7 +7286,9 @@
+ 		this.#autoCompactionAbortController?.abort();
+ 		const autoCompactionAbortController = new AbortController();
+ 		this.#autoCompactionAbortController = autoCompactionAbortController;
+-		const autoCompactionSignal = autoCompactionAbortController.signal;
++		const autoCompactionSignal = options.checkpoint?.signal
++			? AbortSignal.any([autoCompactionAbortController.signal, options.checkpoint.signal])
++			: autoCompactionAbortController.signal;
+ 
+ 		let compactionCommitted = false;
+ 		try {
+@@ -7816,7 +7920,12 @@
+ 					const candidate = candidates[candidateIndex];
+ 					const hasMoreCandidates = candidateIndex < candidates.length - 1;
+ 					const hasMoreMethods = methodIndex + 1 < methods.length;
+-					const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
++					if (this.#compactionModelOrder) autoCompactionSignal.throwIfAborted();
++					const apiKey = await this.#host.modelRegistry.getApiKey(
++						candidate,
++						this.#host.sessionId(),
++						this.#compactionModelOrder ? { signal: autoCompactionSignal } : undefined,
++					);
+ 					if (!apiKey) continue;
+ 					throwIfNativeCompactionFailureBlocks(nativeCompactionFailure, candidate, preparation.settings);
+ 
+@@ -7871,6 +7980,7 @@
+ 										);
+ 										const message = await stream.result();
+ 										journal?.(message);
++										this.#checkSummaryResponse(message);
+ 										return message;
+ 									},
+ 									onRemoteUsage: journal,
+@@ -7887,6 +7997,12 @@
+ 								error instanceof NativeCompactionError ? error.cause : error,
+ 								candidate.api,
+ 							);
++							if (
++								this.#compactionModelOrder &&
++								(AIError.is(id, AIError.Flag.Abort) ||
++									error instanceof CompactionCancelledError ||
++									error instanceof CostCapError)
++							) throw error;
+ 							if (AIError.is(id, AIError.Flag.AuthFailed)) {
+ 								if (!nativeCompactionFailure) lastError = this.#buildCompactionAuthError();
+ 								break;
+--- a/src/tools/context.ts
++++ b/src/tools/context.ts
+@@ -55,6 +55,11 @@
+ 		programmatic?: boolean;
+ 		/** Enclosing eval or `bash` invocation for a host-dispatched session tool. */
+ 		parentToolCallId?: string;
++		/** A parent extension's nested call must still be authorized after asynchronous hooks and approvals. */
++		externalTool?: {
++			validate(args: Record<string, unknown>): Record<string, unknown>;
++			assertActive(): void;
++		};
+ 		/** Spotlight experiment: shapes the final result of each of the agent's own calls. */
+ 		spotlightShape?: CalledToolShaper;
+ 		/** The session's open approvals, so a tool's own prompt (an eval prelude's) can be answered by an extension. */
+--- a/src/ui/extensions/render-output.tsx
++++ b/src/ui/extensions/render-output.tsx
+@@ -19,6 +19,7 @@
+  *   rows that throw while painting draw one error row instead.
+  */
+ import type { JSXNode, KeyEvent, PasteEvent } from "@oh-my-pi/pi-tui";
++import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
+ import { isUiNode, type UiNode } from "@oh-my-pi/pi-tui/node";
+ import { type Accessor, onCleanup, signal, untrack } from "@oh-my-pi/pi-tui/reactive";
+ import { truncate } from "@oh-my-pi/pi-tui/text/width";
+@@ -33,7 +34,7 @@
+ 	readonly revision?: Accessor<unknown>;
+ 	/** The renderer threw, returned something unusable, or its rows threw while painting. */
+ 	readonly onError?: (error: unknown) => void;
+-	/** Hand keys and pastes to a rows object's `handleInput` (a `ctx.ui.custom` view). */
++	/** Hand keys, pastes and pointer events to interactive rows (a `ctx.ui.custom` view). */
+ 	readonly input?: boolean;
+ }
+ 
+@@ -134,10 +135,13 @@
+ 		local();
+ 		return paintRows(rows, width, report);
+ 	};
+-	if (!options?.input || typeof rows.handleInput !== "function") return <canvas paint={paint} />;
+-	const deliver = (data: string): boolean => {
++	if (!options?.input || (!rows.handleInput && !rows.handleMouse)) return <canvas paint={paint} />;
++	const deliver = (data: string | MouseEvent): boolean => {
+ 		try {
+-			rows.handleInput?.(data);
++			if (typeof data === "string") {
++				if (!rows.handleInput) return false;
++				rows.handleInput(data);
++			} else if (!rows.handleMouse?.(data)) return false;
+ 		} catch (error) {
+ 			options.onError?.(error);
+ 		}
+@@ -147,6 +151,7 @@
+ 	return (
+ 		<canvas
+ 			paint={paint}
++			onMouse={rows.handleMouse ? deliver : undefined}
+ 			onKey={(key: KeyEvent) => key.kind !== "release" && deliver(key.raw)}
+ 			// Bracketed paste, as the raw bytes a row component's `handleInput` always received.
+ 			onPaste={(paste: PasteEvent) => deliver(`\x1b[200~${paste.text}\x1b[201~`)}

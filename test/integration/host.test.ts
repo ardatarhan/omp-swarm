@@ -54,7 +54,9 @@ test('Agent Hub steers, wakes the same restricted worker, then aborts its live s
   expect(wake).toContain('board-public');
   expect(wake).not.toContain('steer-now');
   omp.send('\x1b');
-  await omp.screen(/SwarmProbe/);
+  // A streaming transcript can repaint the agent name before Escape reaches the roster.
+  // Only the roster interprets x as Kill; the transcript treats it as draft text.
+  await omp.screen(/Kill/i);
   omp.send('x');
   await omp.until('provider disconnect', () => aborted);
   await closeFromHub(omp);

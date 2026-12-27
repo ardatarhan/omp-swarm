@@ -1,4 +1,4 @@
-// Adapted from pi-swarm's workspace.ts (MIT). See LICENSE.
+// Adapted workspace management (MIT, see LICENSE).
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, createReadStream, realpathSync } from "node:fs";
