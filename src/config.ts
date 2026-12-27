@@ -1,0 +1,334 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { z } from "@oh-my-pi/omptype/zod";
+import { getAgentDir, getProjectAgentDir } from "@oh-my-pi/pi-utils/dirs";
+
+const workerName = /^[a-z][a-z0-9_-]{0,30}$/;
+const cap = z.number().int().min(1).max(12);
+const modelId = z.string().regex(/^[^/\s]+\/\S+$/);
+const names = z.array(z.string().regex(/\S/));
+const roleSchema = z.object({
+  model: z.union([modelId, z.array(modelId).min(1)]).optional(),
+  spread: z.boolean().optional(),
+  thinking: z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]).optional(),
+  tools: names.optional(),
+  skills: names.optional(),
+  codemode: z.boolean().optional(),
+  max: cap.optional(),
+}).strict();
+const configSchema = z.object({
+  maxWorkers: cap.optional(),
+  models: z.record(z.string().regex(workerName), roleSchema).optional(),
+  compaction: z.object({ model: z.union([modelId, z.array(modelId)]).optional() }).strict().optional(),
+}).strict();
+
+export type RoleConfig = z.infer<typeof roleSchema>;
+export type RoleModels = Record<string, RoleConfig>;
+type SwarmFile = z.infer<typeof configSchema>;
+export type SwarmConfig = {
+  models: RoleModels;
+  compactionModels: string[];
+  maxWorkers: number;
+  /** Project-only roles must still count toward their original profile pool. */
+  profileLimits?: RoleModels;
+};
+
+function parseFile(value: unknown, path: string): SwarmFile {
+  const result = configSchema.safeParse(value);
+  if (!result.success) throw new Error(`Invalid ${path}: ${result.error.message}`);
+  return result.data;
+}
+
+function readConfig(dir: string): SwarmFile {
+  const path = join(dir, "swarm.json");
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw new Error(`Cannot read ${path}: ${error}`);
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch (error) {
+    throw new Error(`Invalid JSON in ${path}: ${error}`);
+  }
+  return parseFile(value, path);
+}
+
+/** Preserve requested order, including the distinction between absent and explicitly empty. */
+export function narrow(ceiling: string[], requested?: string[]): string[] {
+  return requested === undefined ? ceiling : [...new Set(requested)].filter(value => ceiling.includes(value));
+}
+
+function list(model: RoleConfig["model"]) {
+  return typeof model === "string" ? [model] : model;
+}
+
+function roleOf(models: RoleModels, name: string): string {
+  while (name) {
+    if (Object.hasOwn(models, name)) return name;
+    const dash = name.lastIndexOf("-");
+    if (dash < 0) break;
+    name = name.slice(0, dash);
+  }
+  return "default";
+}
+
+/** A new model list resets spread; a role's max belongs only to its own pool. */
+function override(base: RoleConfig, role: RoleConfig): RoleConfig {
+  const result = { ...base, ...role };
+  if (role.model !== undefined && role.spread === undefined) delete result.spread;
+  if (role.max === undefined) delete result.max;
+  return result;
+}
+
+/** Resolve missing fields from successively shorter hyphen prefixes, then default. */
+export function roleConfig(models: RoleModels, name: string): RoleConfig {
+  const key = roleOf(models, name);
+  if (key === "default") return models.default ?? {};
+  const dash = key.lastIndexOf("-");
+  const base = dash < 0 ? models.default : roleConfig(models, key.slice(0, dash));
+  return base ? override(base, models[key]) : models[key];
+}
+
+function restrict(profile: RoleConfig, project: RoleConfig): RoleConfig {
+  const role = override(profile, project);
+  if (profile.model !== undefined && project.model !== undefined) {
+    const allowed = narrow(list(profile.model)!, list(project.model));
+    // [] means denied, never "use the coordinator".
+    role.model = typeof project.model === "string" && allowed.length ? project.model : allowed;
+  }
+  for (const key of ["tools", "skills"] as const) {
+    if (profile[key] !== undefined) role[key] = narrow(profile[key], project[key]);
+  }
+  if (profile.codemode === false) role.codemode = false;
+  return role;
+}
+
+function merge(profile: SwarmFile, project: SwarmFile): SwarmConfig {
+  const base = profile.models ?? {};
+  const local = project.models ?? {};
+  const roles = new Set([...Object.keys(base), ...Object.keys(local)]);
+  const models = Object.fromEntries([...roles].map(key => {
+    const role = restrict(roleConfig(base, key), roleConfig(local, key));
+    // Limits are per named pool, not fields inherited from a shorter prefix.
+    const max = Math.min(base[key]?.max ?? Infinity, local[key]?.max ?? Infinity);
+    if (Number.isFinite(max)) role.max = max;
+    else delete role.max;
+    return [key, role];
+  }));
+  const ceiling = list(profile.compaction?.model);
+  const requested = list(project.compaction?.model);
+  const config: SwarmConfig = {
+    models,
+    compactionModels: ceiling ? narrow(ceiling, requested) : requested ?? [],
+    maxWorkers: Math.min(profile.maxWorkers ?? 12, project.maxWorkers ?? 12),
+  };
+  if (roles.size > Object.keys(base).length && Object.values(base).some(role => role.max)) config.profileLimits = base;
+  return config;
+}
+
+export function mergeConfig(profile: unknown = {}, project: unknown = {}): SwarmConfig {
+  return merge(parseFile(profile, "profile swarm.json"), parseFile(project, ".omp/swarm.json"));
+}
+
+export function loadConfig(ctx: { cwd: string; isProjectTrusted(): boolean }): SwarmConfig {
+  return merge(readConfig(getAgentDir()), ctx.isProjectTrusted() ? readConfig(getProjectAgentDir(ctx.cwd)) : {});
+}
+
+function observer(name: string) {
+  return name === "monitor" || name === "narrator";
+}
+
+function worker(name: string) {
+  return name !== "coordinator" && !observer(name);
+}
+
+const reuse = "Give the work to a live worker, or kill one that is finished. Don't work around the limit with another name.";
+type Limits = Pick<SwarmConfig, "models" | "maxWorkers" | "profileLimits">;
+
+export function limitReached({ models, maxWorkers, profileLimits }: Limits, live: string[], added: string[]): string | undefined {
+  const current = live.filter(worker);
+  const joining = added.filter(worker);
+  if (current.length + joining.length > maxWorkers) return `Maximum ${maxWorkers} live workers plus monitor. ${reuse}`;
+  for (const pools of profileLimits ? [models, profileLimits] : [models]) {
+    for (const role of new Set(joining.map(name => roleOf(pools, name)))) {
+      const max = pools[role]?.max;
+      if (!max) continue;
+      const same = (name: string) => roleOf(pools, name) === role;
+      const existing = current.filter(same);
+      if (existing.length + joining.filter(same).length > max) {
+        const names = existing.map(name => `@${name}`).join(", ") || "none";
+        return `Maximum ${max} live ${role} worker${max > 1 ? "s" : ""} (swarm.json). Live: ${names}. ${reuse}`;
+      }
+    }
+  }
+}
+
+export function describeLimits({ models, maxWorkers }: Limits): string {
+  const limits = maxWorkers < 12 ? [`${maxWorkers} in total`] : [];
+  for (const [role, { max }] of Object.entries(models)) {
+    if (max) limits.push(`${max} ${role === "default" ? "without a configured role" : role}`);
+  }
+  return limits.length ? `The user limits live workers: at most ${limits.join(", ")}. Reuse waiting workers for new work.` : "";
+}
+
+export function describeRoles(models: RoleModels): string {
+  const roles = Object.keys(models).filter(role => role !== "default" && worker(role));
+  const shared: string[] = [];
+  const descriptions: string[] = [];
+  for (const role of [...roles, "default"]) {
+    const { model, spread, skills } = roleConfig(models, role);
+    const options = list(model);
+    const details: string[] = [];
+    if (spread && options && options.length > 1) shared.push(`${role === "default" ? "any other name" : role}: ${options.join(", ")}`);
+    else if (options?.length) details.push(options[0]);
+    if (skills?.length) details.push(`skills: ${skills.join(", ")}`);
+    if (role !== "default") descriptions.push(`${role}${details.length ? ` (${details.join("; ")})` : ""}`);
+  }
+  const choice = shared.length
+    ? `Swarm spreads workers over several models to share the load: ${shared.join("; ")}. Omit model so it picks the least used one. Name one of these models only when the task gives a specific reason; the others stay its fallbacks.`
+    : "";
+  if (!roles.length) return choice;
+  return [`The user configured these worker roles: ${descriptions.join(", ")}. Name a worker with that role, or role-suffix such as ${roles[0]}-api, and omit model so its configuration applies.`, choice].filter(Boolean).join(" ");
+}
+
+/** Prefer usable providers with the fewest workers, then the least used model, then list order. */
+export function leastUsed(models: string[], load: string[], exhausted?: ReadonlySet<string>): string {
+  if (!models.length) throw new Error("No models to choose from");
+  const provider = (id: string) => id.slice(0, id.indexOf("/"));
+  const shared = new Map<string, number>();
+  const own = new Map<string, number>();
+  for (const id of load) {
+    const key = provider(id);
+    shared.set(key, (shared.get(key) ?? 0) + 1);
+    own.set(id, (own.get(id) ?? 0) + 1);
+  }
+  const usable = exhausted && models.some(id => !exhausted.has(id));
+  let best = models[0];
+  let minShared = Infinity, minOwn = Infinity;
+  for (const id of models) {
+    if (usable && exhausted.has(id)) continue;
+    const total = shared.get(provider(id)) ?? 0;
+    const count = own.get(id) ?? 0;
+    if (total < minShared || (total === minShared && count < minOwn)) {
+      best = id;
+      minShared = total;
+      minOwn = count;
+    }
+  }
+  return best;
+}
+
+export type AdmissionAccess = {
+  defaultModel: string;
+  /** Canonical provider/id values in the parent session's usable scope. */
+  models: readonly string[];
+  skills: readonly string[];
+  exhausted?: ReadonlySet<string>;
+};
+export type MemberSettings = {
+  model: string;
+  models?: string[];
+  spread?: boolean;
+  level?: RoleConfig["thinking"];
+  tools?: string[];
+  skills?: string[];
+  codemode?: boolean;
+};
+
+/** Pass the host's filtered tool names to report requested tools it cannot expose. */
+export function missing(member: Pick<MemberSettings, "tools" | "skills"> & { name: string },
+  available: { tools?: readonly string[]; skills: readonly string[] }): string[] {
+  const lost: string[] = [];
+  if (available.tools) {
+    for (const name of member.tools ?? []) if (!available.tools.includes(name)) lost.push(`tool ${name}`);
+  }
+  for (const name of member.skills ?? []) if (!available.skills.includes(name)) lost.push(`skill ${name}`);
+  return lost.length ? [`Not available for @${member.name}, check swarm.json: ${lost.join(", ")}`] : [];
+}
+
+export function configured(roles: RoleModels, name: string, access: AdmissionAccess, model?: string, load?: string[]): MemberSettings {
+  const role = roleConfig(roles, name);
+  const resolve = (id: string) => {
+    if (access.models.includes(id)) return id;
+    if (!id.includes("/")) {
+      const matches = access.models.filter(item => item.slice(item.indexOf("/") + 1) === id);
+      if (matches.length === 1) return matches[0];
+    }
+    throw new Error(`swarm.json model for @${name}: Unavailable or ambiguous model ${id}. Call swarm with action "models".`);
+  };
+  const chosen = model === undefined ? undefined : resolve(model);
+  const options = list(role.model);
+  let models = options ? [...new Set(options.map(resolve))] : [chosen ?? resolve(access.defaultModel)];
+  if (!models.length || (chosen && !models.includes(chosen))) throw new Error(`Model not allowed for @${name} by swarm.json`);
+  const first = chosen ?? (role.spread && load && models.length > 1 ? leastUsed(models, load, access.exhausted) : models[0]);
+  const index = models.indexOf(first);
+  if (index > 0) models = [...models.slice(index), ...models.slice(0, index)];
+  const settings: MemberSettings = { model: first };
+  if (models.length > 1) {
+    settings.models = models;
+    if (role.spread) settings.spread = true;
+  }
+  if (role.thinking) settings.level = role.thinking;
+  if (observer(name)) return { ...settings, tools: [], skills: [] };
+  const [error] = missing({ name, skills: role.skills }, access);
+  if (error) throw new Error(error);
+  if (role.tools) settings.tools = role.tools;
+  if (role.skills) settings.skills = role.skills;
+  if (role.codemode) settings.codemode = true;
+  return settings;
+}
+
+type Existing = { name: string; group?: string; state: string; model: string };
+type Request = { name: string; count?: number; model?: string };
+type Assignment = MemberSettings & { name: string; group?: string };
+
+/** Plan the complete batch, including the first monitor, without starting or mutating any member. */
+export function admit(config: SwarmConfig, roster: readonly Existing[], requests: readonly Request[], access: AdmissionAccess): {
+  workers: Assignment[]; monitor?: Assignment;
+} {
+  const used = new Set<string>();
+  const live: string[] = [];
+  const load: string[] = [];
+  for (const member of roster) {
+    used.add(member.name);
+    if (member.group) used.add(member.group);
+    if (member.state !== "killed" && worker(member.name)) {
+      live.push(member.name);
+      load.push(member.model);
+    }
+  }
+  const reserve = (name: string) => {
+    if (!workerName.test(name) || !worker(name) || ["all", "name", "mention", "username", "worker-name"].includes(name)) {
+      throw new Error(`Invalid or reserved member name: ${name}. Use a lowercase member name without @.`);
+    }
+    if (used.has(name)) throw new Error(`Name already used: @${name}. Killed names cannot be reused.`);
+    used.add(name);
+  };
+  const batch: { name: string; group?: string; model?: string }[] = [];
+  for (const { name, count = 1, model } of requests) {
+    reserve(name);
+    if (!Number.isInteger(count) || count < 1 || count > 12) throw new Error("Worker count must be an integer from 1 to 12");
+    if (count === 1) batch.push({ name, model });
+    else for (let i = 1; i <= count; i++) {
+      const member = `${name}-${i}`;
+      reserve(member);
+      batch.push({ name: member, group: name, model });
+    }
+  }
+  const full = limitReached(config, live, batch.map(member => member.name));
+  if (full) throw new Error(full);
+  for (const id of config.compactionModels) {
+    if (!access.models.includes(id)) throw new Error(`swarm.json compaction model unavailable: ${id}`);
+  }
+  const workers = batch.map(({ name, group, model }) => {
+    const picked = configured(config.models, name, access, model, load);
+    load.push(picked.model);
+    return { name, ...(group && { group }), ...picked };
+  });
+  if (!workers.length || used.has("monitor")) return { workers };
+  return { workers, monitor: { name: "monitor", ...configured(config.models, "monitor", access) } };
+}

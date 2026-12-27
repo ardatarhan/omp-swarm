@@ -1,0 +1,181 @@
+import { expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { __saveDirsForTests, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import {
+  admit, configured, describeLimits, describeRoles, leastUsed, limitReached, loadConfig, mergeConfig,
+  missing, narrow, roleConfig, type RoleModels,
+} from "../src/config.ts";
+
+const access = { defaultModel: "p/session", models: ["p/session", "p/a", "p/b", "q/x"], skills: ["svelte"] };
+
+test("only trusted .omp settings narrow the current OMP profile, and both files are reread", () => {
+  const restore = __saveDirsForTests();
+  const root = mkdtempSync(join(tmpdir(), "omp-swarm-config-"));
+  try {
+    setAgentDir(root);
+    const cwd = join(root, "project");
+    const ctx = { cwd, isProjectTrusted: () => true };
+    mkdirSync(join(cwd, ".omp"), { recursive: true });
+    expect(loadConfig(ctx)).toEqual({ models: {}, compactionModels: [], maxWorkers: 12 });
+    const user = join(root, "swarm.json");
+    const local = join(cwd, ".omp", "swarm.json");
+    writeFileSync(user, JSON.stringify({ maxWorkers: 5, models: { ui: { tools: ["read"] } } }));
+    writeFileSync(local, JSON.stringify({ maxWorkers: 9, models: { ui: { tools: ["bash", "read"] } } }));
+    expect(loadConfig(ctx).maxWorkers).toBe(5);
+    expect(loadConfig(ctx).models.ui.tools).toEqual(["read"]);
+    writeFileSync(user, JSON.stringify({ maxWorkers: 7 }));
+    writeFileSync(local, JSON.stringify({ maxWorkers: 3 }));
+    expect(loadConfig(ctx).maxWorkers).toBe(3);
+    for (const invalid of ["{", '{"models":{"ui":{"model":"no-provider"}}}', '{"maxWorkers":0}']) {
+      writeFileSync(local, invalid);
+      expect(() => loadConfig(ctx)).toThrow(/\.omp\/swarm\.json/);
+      expect(loadConfig({ cwd, isProjectTrusted: () => false }).maxWorkers).toBe(7);
+    }
+  } finally {
+    restore();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("invalid worker caps, role settings and typos fail closed in either layer", () => {
+  for (const maxWorkers of [0, -1, 1.5, 13]) {
+    expect(() => mergeConfig({ maxWorkers })).toThrow(/maxWorkers/);
+    expect(() => mergeConfig({}, { models: { ui: { max: maxWorkers } } })).toThrow(/max/);
+  }
+  for (const bad of [
+    { model: {} }, { compaction: { mode: "p/a" } }, { models: { ui: { thinking: "huge" } } },
+    { models: { ui: { model: [] } } }, { models: { ui: { model: ["p/a", "p/ b"] } } },
+    { models: { ui: { skills: [" "] } } }, { models: { ui: { tool: ["bash"] } } },
+  ]) expect(() => mergeConfig({}, bad)).toThrow(/swarm\.json/);
+});
+
+test("the project cannot expand an empty ceiling or introduce new fallback models", () => {
+  expect(narrow([], ["edit"])).toEqual([]);
+  expect(narrow(["read"], ["read", "bash"])).toEqual(["read"]);
+  expect(narrow(["p/a", "q/b"], ["q/b", "p/a", "q/b"])).toEqual(["q/b", "p/a"]);
+  const config = mergeConfig(
+    { compaction: { model: ["p/a", "q/x"] }, models: { default: { model: ["p/a", "q/x"], spread: true } } },
+    { compaction: { model: ["p/b", "q/x"] }, models: { default: { model: ["q/x", "p/b", "p/a"] } } },
+  );
+  expect(config.compactionModels).toEqual(["q/x"]);
+  expect(config.models.default).toEqual({ model: ["q/x", "p/a"] });
+  expect(mergeConfig({ compaction: { model: [] } }, { compaction: { model: "p/a" } }).compactionModels).toEqual([]);
+});
+
+test("resolve each layer's fields by hyphen prefix before intersecting capabilities", () => {
+  const { models } = mergeConfig({ models: {
+    default: { tools: ["read", "edit"], skills: ["svelte"], thinking: "medium" },
+    ui: { tools: ["read"], model: ["p/a", "p/b"], spread: true, codemode: false },
+    "ui-mobile": { skills: [], thinking: "high" },
+  } }, { models: {
+    default: { tools: ["bash", "read", "edit"] },
+    ui: { skills: ["svelte"], codemode: true },
+    "ui-mobile-a": { model: ["q/x", "p/b"], tools: ["read", "edit", "bash"] },
+  } });
+  expect(roleConfig(models, "ui-mobile-a-2")).toEqual({
+    model: ["p/b"], thinking: "high", tools: ["read"], skills: [], codemode: false,
+  });
+  expect(roleConfig(models, "ui-mobile-b").spread).toBe(true);
+  expect(roleConfig(models, "uikit").tools).toEqual(["read", "edit"]);
+  expect(roleConfig(mergeConfig({ models: { ui: { skills: ["svelte"] } } },
+    { models: { default: { skills: [] } } }).models, "ui-card").skills).toEqual([]);
+});
+
+test("a disjoint model policy never falls back to the coordinator or an explicit choice", () => {
+  const { models } = mergeConfig({ models: { ui: { model: "p/a" } } }, { models: { "ui-api": { model: "p/b" } } });
+  expect(() => configured(models, "ui-api", access)).toThrow(/@ui-api/);
+  expect(() => configured(models, "ui-api", access, "p/b")).toThrow(/@ui-api/);
+  expect(() => configured(models, "ui-2", access, "q/x")).toThrow(/@ui-2/);
+});
+
+test("worker permissions and code mode do not leak to observers", () => {
+  const roles: RoleModels = {
+    default: { tools: ["read"], skills: ["svelte"], codemode: true, thinking: "medium" },
+    monitor: { model: "p/a", thinking: "off", tools: ["bash"] },
+    narrator: { skills: ["svelte"] },
+  };
+  expect(configured(roles, "monitor", access)).toEqual({ model: "p/a", level: "off", tools: [], skills: [] });
+  expect(configured(roles, "narrator", access)).toEqual({ model: "p/session", level: "medium", tools: [], skills: [] });
+  expect(configured(roles, "api", access)).toMatchObject({ model: "p/session", tools: ["read"], skills: ["svelte"], codemode: true });
+  expect(missing({ name: "api", tools: ["read", "bash"], skills: ["svelte", "rust"] },
+    { tools: ["read"], skills: ["svelte"] }).join(" ")).toMatch(/@api.*tool bash.*skill rust/);
+});
+
+test("a more specific project role cannot split a profile quota into multiple pools", () => {
+  const config = mergeConfig({ models: { ui: { max: 2 } } },
+    { models: { ui: { max: 7 }, "ui-mobile": { max: 3 }, "ui-web": { thinking: "high" } } });
+  expect(limitReached(config, ["ui"], ["ui-mobile", "ui-web"])).toMatch(/Maximum 2 live ui workers.*@ui/);
+  expect(limitReached(config, ["ui-mobile-a", "ui-web"], ["ui-mobile-b"])).toMatch(/Maximum 2 live ui/);
+  const other = mergeConfig({ models: { default: { max: 1 } } }, { models: { docs: {} } });
+  expect(limitReached(other, ["api"], ["docs"])).toMatch(/Maximum 1 live default/);
+});
+
+test("default limits apply only to unassigned roles; the coordinator sees role and total limits", () => {
+  const config = mergeConfig({ maxWorkers: 9, models: { verifier: { max: 1 } } }, { maxWorkers: 4, models: { default: { max: 2 } } });
+  expect(limitReached(config, ["verifier"], ["verifier-api"])).toMatch(/Maximum 1 live verifier worker.*@verifier/);
+  expect(limitReached(config, ["verifier"], ["dev-1", "dev-2"])).toBeUndefined();
+  expect(limitReached(config, ["verifier"], ["dev-1", "dev-2", "dev-3"])).toMatch(/Maximum 2 live default workers.*none/);
+  expect(describeLimits(config)).toMatch(/4 in total.*1 verifier.*2 without a configured role/);
+  expect(describeLimits(mergeConfig())).toBe("");
+});
+
+test("waiting and paused workers count, but observers, killed members and coordinator do not", () => {
+  const roster = ["coordinator", "monitor", "narrator", "old"].map(name => ({ name, state: name === "old" ? "killed" : "waiting", model: "p/a" }));
+  const workers = Array.from({ length: 11 }, (_, i) => ({ name: `api-${i}`, state: i % 2 ? "paused" : "waiting", model: "p/a" }));
+  const config = mergeConfig();
+  expect(admit(config, [...roster, ...workers], [{ name: "docs" }], access).workers.map(w => w.name)).toEqual(["docs"]);
+  expect(() => admit(config, [...roster, ...workers], [{ name: "docs", count: 2 }], access)).toThrow(/Maximum 12 live workers/);
+  expect(() => admit(config, roster, [{ name: "old" }], access)).toThrow(/already used/);
+  expect(limitReached(config, ["coordinator", "monitor", "narrator", ...workers.map(w => w.name)], ["docs"])).toBeUndefined();
+});
+
+test("reject invalid, reserved, duplicate and overlapping group names before admission", () => {
+  const config = mergeConfig();
+  for (const name of ["", "a".repeat(32), "@ui", "UI", "all", "name", "mention", "username", "worker-name", "coordinator", "monitor", "narrator"]) {
+    expect(() => admit(config, [], [{ name }], access)).toThrow(/name/);
+  }
+  for (const count of [0, 1.5, 13]) expect(() => admit(config, [], [{ name: "api", count }], access)).toThrow(/count/);
+  expect(() => admit(config, [], [{ name: "dev", count: 2 }, { name: "dev-1" }], access)).toThrow(/already used/);
+  expect(() => admit(config, [{ name: "dev-1", group: "dev", state: "killed", model: "p/a" }], [{ name: "dev" }], access)).toThrow(/already used/);
+});
+
+test("a bad second assignment, fallback or automatic monitor rejects the entire batch", () => {
+  const requests = [{ name: "ok" }, { name: "other" }];
+  for (const role of [{ model: ["p/a", "q/gone"] }, { skills: ["inaccessible"] }]) {
+    const config = mergeConfig({ models: { other: role } });
+    expect(() => admit(config, [], requests, access)).toThrow(/@other.*(q\/gone|inaccessible)/);
+  }
+  const compact = mergeConfig({}, { compaction: { model: ["p/b", "q/gone"] } });
+  expect(() => admit(compact, [], requests, access)).toThrow(/compaction.*q\/gone/);
+  const config = mergeConfig({ models: { monitor: { model: "p/gone" } } });
+  expect(() => admit(config, [], requests, access)).toThrow(/@monitor.*p\/gone/);
+  expect(admit(config, [{ name: "monitor", state: "waiting", model: "p/a" }], requests, access).monitor).toBeUndefined();
+});
+
+test("provider first, then model use, then config order; rotate fallback lists per assignment", () => {
+  const list = ["p/a", "q/x", "p/b"];
+  const config = mergeConfig({ models: {
+    default: { model: list, spread: true }, verifier: { model: ["p/b", "p/a"] }, docs: { thinking: "low" },
+  } });
+  const { workers, monitor } = admit(config, [], [{ name: "dev", count: 4 }, { name: "verifier", count: 2 }], access);
+  expect(workers.map(w => [w.name, w.model])).toEqual([
+    ["dev-1", "p/a"], ["dev-2", "q/x"], ["dev-3", "p/b"], ["dev-4", "q/x"], ["verifier-1", "p/b"], ["verifier-2", "p/b"],
+  ]);
+  expect(workers[1]).toMatchObject({ group: "dev", models: ["q/x", "p/b", "p/a"], spread: true });
+  expect(monitor?.model).toBe("p/a");
+  expect(configured(config.models, "hard", access, "p/b").models).toEqual(["p/b", "p/a", "q/x"]);
+  expect(leastUsed(list, ["p/b", "p/b", "q/x"])).toBe("q/x");
+  expect(leastUsed(list, ["p/a", "q/x"])).toBe("p/b");
+  expect(leastUsed(list, [], new Set(["p/a"]))).toBe("q/x");
+  expect(describeRoles(config.models)).toMatch(/verifier \(p\/b\).*docs: p\/a, q\/x, p\/b; any other name: p\/a, q\/x, p\/b/);
+  expect(describeRoles({ monitor: {}, narrator: {} })).toBe("");
+});
+
+test("explicit unambiguous short ids resolve only against the caller's usable models", () => {
+  expect(configured({}, "test", access, "a").model).toBe("p/a");
+  expect(() => configured({}, "test", { ...access, models: ["p/a", "q/a"] }, "a")).toThrow(/ambiguous/);
+  expect(() => configured({}, "test", access, "q/gone")).toThrow(/q\/gone/);
+  expect(() => configured({}, "test", { ...access, models: [] })).toThrow(/p\/session/);
+});
