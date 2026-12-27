@@ -5,8 +5,8 @@ import { launchOmp } from './omp.ts';
 async function closeFromHub(omp: Awaited<ReturnType<typeof launchOmp>>) {
   await omp.screen(/aborted/i);
   omp.send('\x1b');
-  // A partial redraw may restore only the welcome area and leave the model footer untouched.
-  await omp.screen(/fixture-parent|v\d+\.\d+\.\d+|╰─/);
+  // The Hub has its own composer. Wait for the main model or welcome banner, not a shared border.
+  await omp.screen(/fixture-parent|v\d+\.\d+\.\d+/);
   omp.send('/probe-close\r');
   expect(await omp.event('closed')).toMatchObject({ model: 'fixture-parent', running: 0 });
 }
