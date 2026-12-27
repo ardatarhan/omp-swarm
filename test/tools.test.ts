@@ -1,0 +1,127 @@
+import { expect, test } from 'bun:test';
+import * as zod from '@oh-my-pi/omptype/zod';
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from '@oh-my-pi/pi-coding-agent';
+import { Board } from '../src/board.ts';
+import type { Swarm } from '../src/swarm.ts';
+import { coordinatorTools, workerTools, type Command } from '../src/tools.ts';
+
+const pi = { zod } as ExtensionAPI;
+const main = { agent: { kind: 'main' } } as ExtensionContext;
+const child = { agent: { kind: 'sub', depth: 0 } } as ExtensionContext;
+
+function call(tools: ToolDefinition[], name: string, args: Record<string, unknown>, ctx = child, signal?: AbortSignal) {
+  const tool = tools.find(t => t.name === name);
+  if (!tool) throw new Error(`Missing tool: ${name}`);
+  return tool.execute('test', args, signal, undefined, ctx);
+}
+
+test('a depth-zero child cannot touch the main session, even with an active tool handle', async () => {
+  const tools = coordinatorTools(pi, () => { throw new Error('accessed the main session'); });
+  for (const tool of tools) {
+    const args = tool.name === 'swarm' ? { action: 'status' } : tool.name === 'post_to_board' ? { message: 'secret' } : {};
+    await expect(call(tools, tool.name, args)).rejects.toThrow(/main agent/i);
+  }
+});
+
+test('coordinator reads only its own unread page and publishes as itself, never as the caller-supplied author', async () => {
+  const board = new Board();
+  board.record({ type: 'start', title: 'Review', goal: 'Verify' });
+  for (const name of ['coordinator', 'ui']) {
+    board.update({ name, brief: '', model: 'local', level: 'off', cwd: '.', state: 'waiting', stage: 'waiting', cursor: 0, started: 1, activity: '' });
+  }
+  board.post('ui', 'first');
+  board.post('ui', 'second');
+  const session: Pick<Swarm, 'board' | 'post' | 'active'> = {
+    board, active: true, post: (...args) => board.post(...args).post,
+  };
+  const tools = coordinatorTools(pi, () => session as Swarm);
+  await expect(call(tools, 'post_to_board', { author: 'ui', message: 'forged' }, main)).rejects.toThrow(/author/);
+  const reply = await call(tools, 'post_to_board', { message: '@ui check', status: 'review' }, main);
+  expect(reply.content).toEqual([{ type: 'text', text: '#3 coordinator (review): @ui check' }]);
+  expect(board.posts[2].to).toEqual(['ui']);
+  const first = await call(tools, 'read_board', { limit: 1 }, main);
+  expect(first.content).toEqual([{ type: 'text', text: expect.stringContaining('first') }]);
+  const next = await call(tools, 'read_board', {}, main);
+  expect(JSON.stringify(next.content)).toContain('second');
+  expect(JSON.stringify(next.content)).not.toMatch(/first|@ui check/);
+  expect(board.members.get('ui')?.cursor).toBe(0);
+});
+
+test('management rejects legacy or unbounded assignments and malformed nested plans before dispatch', async () => {
+  const accepted: Command[] = [];
+  const session: Pick<Swarm, 'manage' | 'active'> = {
+    active: true, async manage(command) { accepted.push(command); return 'assigned'; },
+  };
+  const tools = coordinatorTools(pi, () => session as Swarm);
+  const add = { action: 'add', name: 'ui', brief: 'layout', workspace: 'copy', integrator: 'api', paths: ['src'] };
+  const thread = { id: 'ui', goal: 'Layout', title: 'UI', tasks: ['ui'] };
+  const plan = { goal: { title: 'Layout', line: 'Improve layout' }, tasks: { ui: 'layout' }, threads: [thread] };
+  for (const args of [
+    { ...add, isolated: true }, { ...add, count: 13 }, { ...add, paths: Array(1000).fill('a') },
+    { action: 'plan', plan: { ...plan, threads: Array(7).fill(thread) } },
+    { action: 'plan', plan: { ...plan, threads: [{ ...thread, tasks: [] }] } },
+    { action: 'plan', plan: { ...plan, tasks: { ui: ' ' } } },
+  ]) await expect(call(tools, 'swarm', args, main)).rejects.toThrow(/swarm/);
+  await call(tools, 'swarm', add, main);
+  await call(tools, 'swarm', { action: 'plan', plan }, main);
+  expect(accepted).toEqual([add, { action: 'plan', plan }]);
+});
+
+test('coordinator waits for a signal-driven worker change; cancellation interrupts the pending wait', async () => {
+  const cancel = new AbortController();
+  const session: Pick<Swarm, 'waitForWorkers' | 'active'> = {
+    active: true,
+    async waitForWorkers(signal) {
+      if (!signal) throw new Error('uncancellable wait');
+      const { promise, reject } = Promise.withResolvers<string>();
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      return promise;
+    },
+  };
+  const waiting = call(coordinatorTools(pi, () => session as Swarm), 'swarm_wait', {}, main, cancel.signal);
+  cancel.abort(new Error('switched branch'));
+  await expect(waiting).rejects.toThrow('switched branch');
+});
+
+test('monitor and narrator cannot impersonate a worker or each other through direct or nested arguments', async () => {
+  const invoke = async () => { throw new Error('unexpected dispatch'); };
+  const monitor = workerTools(pi, 'monitor', invoke);
+  const narrator = workerTools(pi, 'narrator', invoke);
+  for (const [tools, forbidden] of [
+    [monitor, ['publish_overview', 'read_overview']], [narrator, ['post_to_board']],
+  ] as const) {
+    for (const name of [...forbidden, 'swarm', 'checkpoint', 'bash', 'eval', 'write']) {
+      expect(tools.some(t => t.name === name)).toBe(false);
+    }
+  }
+  await expect(call(monitor, 'post_to_board', { message: 'oops', checkpoint: { name: 'x', summary: 's' } })).rejects.toThrow(/checkpoint/);
+  await expect(call(monitor, 'read_board', { limit: 101 })).rejects.toThrow(/limit/);
+  await expect(call(narrator, 'publish_overview', { running_summary: 'ok', as_of_seq: -1 })).rejects.toThrow(/as_of_seq/);
+  await expect(call(narrator, 'publish_overview', { running_summary: 'a'.repeat(241), as_of_seq: 1 })).rejects.toThrow(/running_summary/);
+  await expect(call(narrator, 'swarm_wait', { calls: [{ name: 'bash' }] })).rejects.toThrow(/calls/);
+});
+
+test('a final post delivers status and wait together; only a saved checkpoint anchors history', async () => {
+  const calls: unknown[] = [];
+  const tools = workerTools(pi, 'worker', async (name, args) => { calls.push({ name, args }); return 'parked'; });
+  const checkpoint = { name: 'review', summary: '  tests passed  ' };
+  const args = { message: 'ready', status: 'done', wait: true, checkpoint };
+  const result = await call(tools, 'post_to_board', args);
+  expect(calls).toEqual([{ name: 'post_to_board', args }]);
+  expect(result.content).toEqual([{ type: 'text', text: 'parked' }]);
+  expect(result.details).toMatchObject({ anchor: { name: 'review', summary: 'tests passed' } });
+  const save = await call(tools, 'checkpoint', { ...checkpoint, name: 'x'.repeat(79) + '\u{10000}' });
+  expect(save.details).toEqual({ anchor: { name: 'x'.repeat(79), summary: 'tests passed' } });
+  for (const lookup of [{}, { name: 'review' }]) {
+    const read = await call(tools, 'checkpoint', lookup);
+    expect(read.details).toBeUndefined();
+  }
+});
+
+test('failed validation or cancellation never publishes, parks or creates an anchor', async () => {
+  const tools = workerTools(pi, 'worker', async () => { throw new Error('unexpected dispatch'); });
+  await expect(call(tools, 'checkpoint', { summary: 'forgot the name' })).rejects.toThrow(/name/i);
+  await expect(call(tools, 'post_to_board', { message: 'oops', wait: true, checkpoint: { name: 'x', summary: ' ' } })).rejects.toThrow(/summary/);
+  await expect(call(tools, 'post_to_board', { message: 'oops', status: 'killed' })).rejects.toThrow(/status/);
+  await expect(call(tools, 'post_to_board', { message: 'late' }, child, AbortSignal.abort(new Error('closed')))).rejects.toThrow('closed');
+});
