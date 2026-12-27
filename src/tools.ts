@@ -78,8 +78,9 @@ export function coordinatorTools(pi: ExtensionAPI, get: () => Swarm): ToolDefini
     name: string, description: string, parameters: ZodLikeSchema<Args>,
     run: (args: Args, signal?: AbortSignal) => string | Promise<string>,
   ): ToolDefinition {
+    const schema: ZodLikeSchema<unknown> = parameters;
     return {
-      name, label: 'Swarm', description, parameters, loadMode: 'essential', defaultInactive: true,
+      name, label: 'Swarm', description, parameters: schema, loadMode: 'essential', defaultInactive: true,
       approval: approval(name),
       async execute(_id, args, signal, _update, ctx) {
         signal?.throwIfAborted();
@@ -119,8 +120,9 @@ export function workerTools(
     name: string, description: string, parameters: ZodLikeSchema<Args>,
     checkpoint?: (args: Args) => Anchor | undefined,
   ): CustomTool {
+    const schema: ZodLikeSchema<unknown> = parameters;
     return {
-      name, label: 'Swarm', description, parameters, loadMode: 'essential', approval: approval(name),
+      name, label: 'Swarm', description, parameters: schema, loadMode: 'essential', approval: approval(name),
       // SDK customTools receive the signal last, unlike extension-registered ToolDefinitions.
       async execute(_id, args, _update, _ctx, signal) {
         signal?.throwIfAborted();

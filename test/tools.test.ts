@@ -40,7 +40,7 @@ test('coordinator reads only its own unread page and publishes as itself, never 
   board.post('ui', 'first');
   board.post('ui', 'second');
   const session: Pick<Swarm, 'board' | 'post' | 'active'> = {
-    board, active: true, post: (...args) => board.post(...args).post,
+    board, active: true, post: (author, message, stage) => board.post(author, message, stage).post,
   };
   const tools = coordinatorTools(pi, () => session as Swarm);
   await expect(coordinatorCall(tools, 'post_to_board', { author: 'ui', message: 'forged' })).rejects.toThrow(/author/);
@@ -61,7 +61,7 @@ test('management rejects legacy or unbounded assignments and malformed nested pl
     active: true, async manage(command) { accepted.push(command); return 'assigned'; },
   };
   const tools = coordinatorTools(pi, () => session as Swarm);
-  const add = { action: 'add', name: 'ui', brief: 'layout', workspace: 'copy', integrator: 'api', paths: ['src'] };
+  const add = { action: 'add', name: 'ui', brief: 'layout', workspace: 'copy', integrator: 'api', paths: ['src'] } satisfies Command;
   const thread = { id: 'ui', goal: 'Layout', title: 'UI', tasks: ['ui'] };
   const plan = { goal: { title: 'Layout', line: 'Improve layout' }, tasks: { ui: 'layout' }, threads: [thread] };
   for (const args of [

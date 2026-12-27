@@ -240,11 +240,15 @@ class Job {
     return worker;
   }
 
+  private get contextWindow() {
+    return this.worker?.session.model?.contextWindow ?? undefined;
+  }
+
   private message(message: AgentMessage, direct: boolean) {
     if (!this.live) return;
     if (message.role === 'assistant') {
       this.last = message;
-      if (message.stopReason === 'error' || message.stopReason === 'aborted' || isOverflow(message, this.worker?.session.model?.contextWindow)) return;
+      if (message.stopReason === 'error' || message.stopReason === 'aborted' || isOverflow(message, this.contextWindow)) return;
     } else if (message.role !== 'user' && message.role !== 'toolResult') return;
     if (anchorOf(message)) this.reminder.reset();
     const { board } = this.swarm;
@@ -323,7 +327,7 @@ class Job {
     try {
       if (!this.live) return;
       if (hub.error?.name === 'AbortError') throw hub.error;
-      if (hub.error || isOverflow(this.last, this.worker!.session.model?.contextWindow)) {
+      if (hub.error || isOverflow(this.last, this.contextWindow)) {
         await this.request(this.worker!, undefined, direct, hub.error);
       }
     } catch (error) {
@@ -454,7 +458,7 @@ class Job {
       const messages = session.agent.state.messages;
       const last = messages.at(-1);
       if (last?.role === 'assistant') {
-        if (last.stopReason !== 'error' && !isOverflow(last, session.model?.contextWindow)) throw new Error('Unsafe continuation');
+        if (last.stopReason !== 'error' && !isOverflow(last, this.contextWindow)) throw new Error('Unsafe continuation');
         session.agent.replaceMessages(messages.slice(0, -1));
       }
       if (session.agent.state.messages.at(-1)?.role === 'assistant') throw new Error('Incomplete tool batch');
@@ -463,10 +467,10 @@ class Job {
     let last = text === undefined ? this.last : await attempt(text);
     let compacted = false;
     for (;;) {
-      if (isOverflow(last, session.model?.contextWindow)) {
+      if (isOverflow(last, this.contextWindow)) {
         this.reason = handoff;
         const result = await recoverOverflow(last, {
-          signal, contextWindow: session.model?.contextWindow, alreadyRetried: this.autoRetried || compacted,
+          signal, contextWindow: this.contextWindow, alreadyRetried: this.autoRetried || compacted,
           compact: async () => {
             compacted = true;
             const result = await session.compact(undefined, { signal, suppressContinuation: true });
