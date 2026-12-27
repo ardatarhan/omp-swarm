@@ -12,6 +12,8 @@ export type Options = NonNullable<Parameters<typeof createAgentSession>[0]>;
 type Assistant = Extract<ExtensionAgentMessage, {role: 'assistant'}>;
 type Message = Extract<AgentSessionEvent, {type: 'message_end'}>['message'];
 type Release = () => void;
+type FollowUp = { from: string; text: string };
+type Admission = void | Release | 'queued';
 
 type ToolOptions = Pick<Options, 'customTools'> & {
   tools: readonly string[];
@@ -33,7 +35,8 @@ export type WorkerOptions = ToolOptions & Pick<Options,
   onText?(text: string, direct: boolean): void;
   onUsage?(usage: Assistant['usage'], direct: boolean): void;
   onError?(error: Error, direct: boolean): void;
-  beforeTurn?(direct: boolean, signal: AbortSignal): void | Release | Promise<void | Release>;
+  /** Only a fresh Hub follow-up supplies its message. A queued admission must not run or publish here. */
+  beforeTurn?(direct: boolean, signal: AbortSignal, followUp?: FollowUp): Admission | Promise<Admission>;
   shouldPark?(): boolean;
 };
 
@@ -274,7 +277,7 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
     await session.sendUserMessage(text, {deliverAs: 'aside', attribution: 'agent'});
   }
 
-  async function execute(turn: ExtensionAgentRunContext, text: string | undefined, privateTurn: boolean) {
+  async function execute(turn: ExtensionAgentRunContext, text: string | undefined, privateTurn: boolean, followUp?: FollowUp) {
     const signal = AbortSignal.any([turn.signal, lifetime.signal]);
     let release: void | Release = undefined;
     let aborting: Promise<void> | undefined;
@@ -307,7 +310,9 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
       // remove permissions, but must never add a previously unclaimed write.
       const admitted = currentTools();
       turnNames = admitted;
-      release = await options.beforeTurn?.(privateTurn, signal);
+      const admission = await options.beforeTurn?.(privateTurn, signal, followUp);
+      if (admission === 'queued') return '';
+      release = admission;
       const permitted = currentTools().filter(name => admitted.includes(name));
       turnNames = permitted;
       const enabled = session.getEnabledToolNames();
@@ -351,8 +356,8 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
   }
 
   // Hub jobs report only safe failures. The scheduler still receives the actual local error.
-  function start(turn: ExtensionAgentRunContext, text: string | undefined, privateTurn: boolean) {
-    const work = execute(turn, text, privateTurn);
+  function start(turn: ExtensionAgentRunContext, text: string | undefined, privateTurn: boolean, followUp?: FollowUp) {
+    const work = execute(turn, text, privateTurn, followUp);
     settled = work.then(() => {}, () => {});
     return work;
   }
@@ -383,7 +388,7 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
       },
       onFollowUp(message, turn) {
         if (lifetime.signal.aborted || hub?.id !== turn.id) return Promise.reject(cancelled());
-        return publish(start(turn, message.text, message.operator === true));
+        return publish(start(turn, message.text, message.operator === true, message));
       },
     }, turn => {
       first = start(turn, text, privateTurn);

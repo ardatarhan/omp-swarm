@@ -220,7 +220,15 @@ class Job {
         if (this.hub) this.hub.error = error;
         else if (!this.mail) this.pause(error, direct);
       },
-      beforeTurn: (direct, signal) => this.beforeTurn(direct, signal),
+      beforeTurn: (direct, signal, followUp) => {
+        if (followUp && (this.mail || this.hub)) {
+          // The old Hub handle can wake after the FIFO reserves a turn, or during fallback.
+          // Use the same queue as active steering; never borrow the reserved turn's SDK branch.
+          this.steer(direct ? followUp.text : `From ${followUp.from}: ${followUp.text}`, direct);
+          return 'queued';
+        }
+        return this.beforeTurn(direct, signal, !!followUp);
+      },
       shouldPark: () => this.parked || !this.live,
     });
     if (!this.live) {
@@ -293,10 +301,9 @@ class Job {
     board.record({ type: 'history', name: this.m.name, messages: [local] });
   }
 
-  private async beforeTurn(direct: boolean, signal: AbortSignal) {
+  private async beforeTurn(direct: boolean, signal: AbortSignal, hub: boolean) {
     if (!this.live || this.m.state === 'paused') throw new Error('Inactive worker');
     const { m, swarm } = this;
-    const hub = !this.mail && !this.hub;
     if (hub) {
       this.resetTurn();
       this.hub = Promise.withResolvers<void>();

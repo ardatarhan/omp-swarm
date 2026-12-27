@@ -29,7 +29,8 @@ function reply(text: string, failed = false): AssistantMessage {
 function team(step: (request: Request) => Promise<void>) {
   const board = new Board();
   board.record({ type: 'start', goal: 'Paylaşılan proje', title: 'Proje' });
-  const hosts = new Map<string, Worker>();
+  type Host = Worker & { followUp(text: string, operator: boolean): Promise<void> };
+  const hosts = new Map<string, Host>();
   const options = new Map<string, WorkerOptions>();
   const requests: Request[] = [];
   const hubWork: string[] = [];
@@ -78,50 +79,53 @@ function team(step: (request: Request) => Promise<void>) {
           } };
       },
     } as unknown as Worker['session'];
-    const worker: Worker = {
+    const worker: Host = {
       session, hubId: name, get direct() { return direct; }, permits: tool => opts.tools.includes(tool),
-      async run(text, privateTurn) {
-        direct = privateTurn;
-        const release = await opts.beforeTurn?.(privateTurn, stop.signal);
-        function emit(message: AgentMessage) {
-          messages.push(message);
-          if (message.role === 'user' || message.role === 'assistant' || message.role === 'toolResult') sessionManager.appendMessage(message);
-          notify?.({ type: 'message_end', message });
-          opts.onMessage?.(message, privateTurn);
-        }
-        try {
-          if (text) emit({ role: 'user', content: text, timestamp: 1 });
-          const request: Request = { name, text, direct: privateTurn, signal: stop.signal, model: model.id, messages: messages.slice(), emit,
-            event(event) { notify?.(event); },
-            async beforeModel(dispatched = true) {
-              const context: AgentContext = { systemPrompt: [], messages: messages.slice() };
-              await beforeModel?.(stop.signal, context);
-              if (dispatched && !opts.shouldPark?.()) notify?.({ type: 'message_start', message: reply('') });
-              return context.messages;
-            },
-            async invoke(toolName, args = {}, signal = stop.signal) {
-              const tool = opts.customTools?.find(t => t.name === toolName) as CustomTool | undefined;
-              if (!tool) throw new Error(`Unavailable: ${toolName}`);
-              const ctx = swarm.ctx as unknown as Parameters<CustomTool['execute']>[3];
-              const result = await tool.execute('t', args, () => {}, ctx, signal);
-              emit({ role: 'toolResult', toolName, toolCallId: 't', timestamp: 2, isError: false, ...result });
-              return result.content.map(part => part.type === 'text' ? part.text : '').join('');
-            },
-          };
-          request.messages = await request.beforeModel();
-          requests.push(request);
-          await step(request);
-        } catch (error) {
-          opts.onError?.(error as Error, privateTurn);
-          throw error;
-        } finally { release?.(); direct = undefined; }
-      },
+      run: (text, direct) => execute(text, direct),
+      followUp: (text, operator) => execute(text, operator, { text, from: operator ? 'user' : 'peer', operator: operator ? true : undefined }),
       async aside(text) {
         // OMP accepts an aside even when the next step will be a parked boundary.
         messages.push({ role: 'user', content: text, attribution: 'agent', timestamp: 1 });
       },
       async close() { stop.abort(); },
     };
+    async function execute(text: string | undefined, privateTurn: boolean, followUp?: { text: string; from: string; operator?: true }) {
+      direct = privateTurn;
+      const release = await opts.beforeTurn?.(privateTurn, stop.signal, followUp);
+      if (release === 'queued') { direct = undefined; return; }
+      function emit(message: AgentMessage) {
+        messages.push(message);
+        if (message.role === 'user' || message.role === 'assistant' || message.role === 'toolResult') sessionManager.appendMessage(message);
+        notify?.({ type: 'message_end', message });
+        opts.onMessage?.(message, privateTurn);
+      }
+      try {
+        if (text) emit({ role: 'user', content: text, timestamp: 1 });
+        const request: Request = { name, text, direct: privateTurn, signal: stop.signal, model: model.id, messages: [], emit,
+          event(event) { notify?.(event); },
+          async beforeModel(dispatched = true) {
+            const context: AgentContext = { systemPrompt: [], messages: messages.slice() };
+            await beforeModel?.(stop.signal, context);
+            if (dispatched && !opts.shouldPark?.()) notify?.({ type: 'message_start', message: reply('') });
+            return context.messages;
+          },
+          async invoke(toolName, args = {}, signal = stop.signal) {
+            const tool = opts.customTools?.find(t => t.name === toolName) as CustomTool | undefined;
+            if (!tool) throw new Error(`Unavailable: ${toolName}`);
+            const ctx = swarm.ctx as unknown as Parameters<CustomTool['execute']>[3];
+            const result = await tool.execute('t', args, () => {}, ctx, signal);
+            emit({ role: 'toolResult', toolName, toolCallId: 't', timestamp: 2, isError: false, ...result });
+            return result.content.map(part => part.type === 'text' ? part.text : '').join('');
+          },
+        };
+        request.messages = await request.beforeModel();
+        requests.push(request);
+        await step(request);
+      } catch (error) {
+        opts.onError?.(error as Error, privateTurn);
+        throw error;
+      } finally { direct = undefined; release?.(); }
+    }
     hosts.set(name, worker);
     options.set(name, opts);
     return worker;
@@ -181,7 +185,7 @@ test('a public Hub followup may read a post while the mailbox waits for its rele
   const m = t.add('ui');
   t.send(m);
   await t.pool.idle(m.name);
-  await t.hosts.get(m.name)!.run('peer', false);
+  await t.hosts.get(m.name)!.followUp('peer', false);
   await t.pool.idle(m.name);
   expect(page).toContain('already read');
   expect(t.requests).toHaveLength(2);
@@ -257,6 +261,80 @@ test('policy removal of every mutation leaves only guarded inspection and no wri
   await pool.close();
 });
 
+test('a private Hub wake racing old-handle retirement cannot leak into either public prompt', async () => {
+  const t = team(async r => {
+    r.emit(reply(r.direct ? 'private-42 reply' : 'public reply'));
+  });
+  const m = t.add('ui');
+  t.send(m, 'first');
+  await t.pool.idle(m.name);
+  const host = t.hosts.get(m.name)!;
+  const dispatch = host.run;
+  // onFollowUp wins the last await in retireWhenIdle, after the mailbox already reserved 'second'.
+  host.run = async (text, direct) => {
+    host.run = dispatch;
+    await host.followUp('private-42 question', true);
+    await dispatch(text, direct);
+  };
+  t.send(m, 'second');
+  await t.pool.idle(m.name);
+  t.send(m, 'third');
+  await t.pool.idle(m.name);
+  expect(t.requests.filter(r => r.direct).map(r => r.text)).toEqual(['private-42 question']);
+  expect(JSON.stringify(t.requests.filter(r => !r.direct).map(r => r.messages))).not.toContain('private-42');
+  expect(t.requests.map(r => r.direct)).toEqual([false, false, true, false]);
+  expect(t.board.posts.map(p => p.body)).toEqual(['@ui first', '@ui second', '@ui third']);
+  expect(t.hubWork).toEqual(['ui']);
+  expect(m.state).toBe('waiting');
+  await t.pool.close();
+});
+
+test('a peer Hub wake racing private fallback is delivered once after private rollback', async () => {
+  const t = team(async r => {
+    if (r.direct && r.model === 'one') {
+      r.emit(reply('quota exceeded', true));
+      throw new Error('quota exceeded');
+    }
+    if (r.direct) r.emit(reply('private-63 reply'));
+  });
+  const m = t.add('ui', { models: ['p/one', 'p/two'] });
+  t.send(m);
+  await t.pool.idle(m.name);
+  const host = t.hosts.get(m.name)!;
+  const dispatch = host.run;
+  host.run = async (text, direct) => {
+    host.run = dispatch;
+    await host.followUp('shared question', false);
+    await dispatch(text, direct);
+  };
+  await expect(host.followUp('private-63 question', true)).rejects.toThrow('quota');
+  await t.pool.idle(m.name);
+  expect(t.requests.map(r => r.direct)).toEqual([false, true, true, false]);
+  expect(t.requests.at(-1)!.text).toBe('From peer: shared question');
+  expect(JSON.stringify(t.requests.at(-1)!.messages)).not.toContain('private-63');
+  expect(t.board.posts.map(p => p.body)).toEqual(['@ui work']);
+  expect(m.state).toBe('waiting');
+  await t.pool.close();
+});
+
+test('an already admitted idle Hub turn restores the public leaf before the mailbox proceeds', async () => {
+  const t = team(async r => {
+    if (r.direct) {
+      t.send(m, 'next');
+      r.emit(reply('private-77 reply'));
+    }
+  });
+  const m = t.add('ui');
+  t.send(m);
+  await t.pool.idle(m.name);
+  await t.hosts.get(m.name)!.followUp('private-77 question', true);
+  await t.pool.idle(m.name);
+  expect(t.requests.map(r => r.direct)).toEqual([false, true, false]);
+  expect(JSON.stringify(t.requests.at(-1)!.messages)).not.toContain('private-77');
+  expect(t.hubWork).toEqual(['ui']);
+  await t.pool.close();
+});
+
 test('a private turn cannot publish, consume a queued call, or leak into a later public context', async () => {
   const blocked: string[] = [];
   const t = team(async r => {
@@ -299,7 +377,7 @@ test('Hub followups hold overlapping writer claims, while unrelated work proceed
   const a = t.add('a', { paths: ['src'] });
   t.send(a);
   await t.pool.idle('a');
-  const follow = t.hosts.get('a')!.run('hub', true);
+  const follow = t.hosts.get('a')!.followUp('hub', true);
   await entered.promise;
   expect(t.pool.busy('a')).toBe(true);
   expect(t.hubWork).toEqual(['a']);
@@ -507,7 +585,7 @@ test('an idle private Hub followup uses the same fallback rules without reopenin
   const m = t.add('ui', { models: ['p/one', 'p/two'] });
   t.send(m);
   await t.pool.idle(m.name);
-  await expect(t.hosts.get(m.name)!.run('private', true)).rejects.toThrow('quota');
+  await expect(t.hosts.get(m.name)!.followUp('private', true)).rejects.toThrow('quota');
   await t.pool.idle(m.name);
   expect(t.requests.map(r => [r.direct, r.model])).toEqual([[false, 'one'], [true, 'one'], [true, 'two']]);
   expect(m.state).toBe('waiting');
