@@ -1,5 +1,6 @@
 import type { AgentMessage } from '@oh-my-pi/pi-agent-core';
 import type { Usage } from '@oh-my-pi/pi-ai';
+import { isContextOverflow } from '@oh-my-pi/pi-ai/error';
 
 export type Anchor = { name: string; summary: string };
 export type Compaction = { summary: string; from: number; at: number; time: number };
@@ -15,15 +16,24 @@ export function anchorOf(message: AgentMessage): Anchor | undefined {
   if (typeof anchor?.name === 'string' && typeof anchor.summary === 'string') return anchor;
 }
 
+function stageName(name?: string) {
+  return name?.trim().slice(0, 80).replace(/\p{Surrogate}$/u, '');
+}
+
+export function checkpointAnchor({ name, summary }: Partial<Anchor>): Anchor | undefined {
+  if (!summary?.trim()) return;
+  const stage = stageName(name);
+  if (!stage) throw new Error('Kontrol noktasına ad verin.');
+  if (summary.length > 24_000) throw new Error('Özet en fazla 24000 karakter olabilir.');
+  return { name: stage, summary: summary.trim() };
+}
+
 /** Saving returns tool details for the journal. Lookup always reads the raw history, never the provider view. */
-export function checkpoint(history: readonly AgentMessage[], { name, summary }: Partial<Anchor>) {
-  const stage = name?.trim().slice(0, 80).replace(/\p{Surrogate}$/u, '');
+export function checkpoint(history: readonly AgentMessage[], args: Partial<Anchor>) {
+  const saved = checkpointAnchor(args);
   const reply = (text: string, anchor?: Anchor) => ({ content: [{ type: 'text' as const, text }], details: anchor ? { anchor } : {} });
-  if (summary?.trim()) {
-    if (!stage) throw new Error('Kontrol noktasına ad verin.');
-    if (summary.length > 24_000) throw new Error('Özet en fazla 24000 karakter olabilir.');
-    return reply(`Checkpoint "${stage}" saved. Earlier results may be shortened; rely on your summary.`, { name: stage, summary: summary.trim() });
-  }
+  if (saved) return reply(`Checkpoint "${saved.name}" saved. Earlier results may be shortened; rely on your summary.`, saved);
+  const stage = stageName(args.name);
   if (stage) {
     for (let i = history.length - 1; i >= 0; i--) {
       const anchor = anchorOf(history[i]);
@@ -178,7 +188,8 @@ export function isOverflow(message: AgentMessage | undefined, contextWindow?: nu
     return !!contextWindow && occupied(message.usage) > contextWindow * 0.9 && !message.content.some(part => part.type === 'toolCall');
   }
   if (message.stopReason !== 'error') return false;
-  return !!message.errorRequiresCompaction || /context[_ ]length[_ ]exceeded|maximum context length|context (?:window )?(?:is full|overflow|exceeded)|(?:prompt|input) (?:is )?too long/i.test(message.errorClassificationMessage ?? message.errorMessage ?? '');
+  return isContextOverflow(message, contextWindow) || (!!message.errorClassificationMessage &&
+    isContextOverflow({ stopReason: 'error', errorStatus: message.errorStatus, errorMessage: message.errorClassificationMessage }));
 }
 
 export type OverflowRecovery = {

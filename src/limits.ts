@@ -1,20 +1,29 @@
 import { setTimeout as sleep } from 'node:timers/promises';
+import { parseRateLimitReason } from '@oh-my-pi/pi-ai/error';
 
 export type LimitKind = 'quota' | 'busy' | 'refused';
 
-const quota = /quota|usage.?limit|allowance|out of (?:budget|credits)|billing|available balance|insufficient (?:balance|credits)|spend(?:ing)?[ _-]?(?:limit|cap)|"code"\s*:\s*"?1308(?!\d)|not available on .* plan/i;
+const quota = /usage.?limit|allowance|out of budget|billing|available balance|"code"\s*:\s*"?1308(?!\d)|not available on .* plan/i;
 const throttled = /\b(?:429|529)\b|rate.?limit|too many requests|overloaded|throttl|\bbusy\b|at capacity|high demand|resource.?exhausted/i;
 const transient = /\b(?:408|500|502|503|504|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ECONNREFUSED)\b|fetch failed|connection (?:reset|closed)|timed? ?out|service unavailable/i;
 
-/** Classify a final provider error, not a user cancellation or an intermediate SDK attempt. */
-export function limitKind(errorMessage: string): LimitKind | undefined {
+/** OMP distinguishes long-lived quota exhaustion from concurrency and rolling-window quotas. */
+function providerLimit(errorMessage: string): LimitKind | undefined {
   if (/client_attestation_denied/i.test(errorMessage)) return 'refused';
+  const reason = parseRateLimitReason(errorMessage);
+  if (reason === 'QUOTA_EXHAUSTED' || reason === 'INSUFFICIENT_G1_CREDITS_BALANCE') return 'quota';
+  if (reason === 'CONCURRENT_LIMIT' || reason === 'RATE_LIMIT_EXCEEDED') return 'busy';
   if (quota.test(errorMessage)) return 'quota';
-  if (throttled.test(errorMessage) || transient.test(errorMessage)) return 'busy';
+  if (throttled.test(errorMessage)) return 'busy';
+}
+
+/** A transport failure can justify fallback after SDK retries, but never a shared provider hold. */
+export function limitKind(errorMessage: string): LimitKind | undefined {
+  return providerLimit(errorMessage) ?? (transient.test(errorMessage) ? 'busy' : undefined);
 }
 
 export function isThrottled(errorMessage: string): boolean {
-  return throttled.test(errorMessage) && !quota.test(errorMessage);
+  return providerLimit(errorMessage) === 'busy';
 }
 
 /** Accept an OMP auto_retry_start event or the timing fields of an HTTP failure. */
@@ -60,13 +69,15 @@ export class Limits {
   observeRetry(provider: string, event: RetryHint): void {
     if (!isThrottled(event.errorMessage ?? '')) return;
     const ms = retryAfterMs(event, this.now());
-    if (ms) this.hold(provider, ms);
+    // OMP owns the retry at the deadline. The first sibling must take the following slot.
+    if (ms) this.hold(provider, ms, true);
   }
 
-  hold(provider: string, ms: number): void {
+  hold(provider: string, ms: number, sdkRetry = false): void {
     const until = this.now() + ms;
     if (!(ms > 0) || !Number.isFinite(until) || until <= (this.pauses.get(provider)?.until ?? 0)) return;
-    this.pauses.set(provider, { until, next: until, spacing: Math.min(1000, Math.ceil(ms / 2)) });
+    const spacing = Math.min(1000, Math.ceil(ms / 2));
+    this.pauses.set(provider, { until, next: sdkRetry ? until + spacing : until, spacing });
   }
 
   /** Reserve once per pause; a longer hold announced while asleep can move the slot later. */

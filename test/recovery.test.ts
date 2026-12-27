@@ -1,9 +1,10 @@
 import { expect, test } from 'bun:test';
 import type { AgentMessage } from '@oh-my-pi/pi-agent-core';
 import type { AssistantMessage, ToolResultMessage } from '@oh-my-pi/pi-ai';
+import { create, Flag } from '@oh-my-pi/pi-ai/error';
 import { Limits, isThrottled, limitKind, retryAfterMs } from '../src/limits.ts';
 import {
-  anchorOf, checkpoint, CheckpointReminder, compactionOf, contextTokens, isOverflow,
+  anchorOf, checkpoint, checkpointAnchor, CheckpointReminder, compactionOf, contextTokens, isOverflow,
   recoverOverflow, summaryMessage, thin,
 } from '../src/context.ts';
 
@@ -26,6 +27,15 @@ test('distinguishes transient errors, provider throttles, quota and malformed re
   for (const message of ['400 invalid tool schema', '401 invalid x-api-key', 'invalid value 14290']) {
     expect(limitKind(message)).toBeUndefined();
   }
+});
+
+test('account credit walls switch models; concurrent request quotas only throttle', () => {
+  const credit = 'Your credit balance is too low to access the Anthropic API.';
+  const concurrent = 'Online prediction concurrent requests quota exceeded';
+  expect(limitKind(credit)).toBe('quota');
+  expect(isThrottled(credit)).toBe(false);
+  expect(limitKind(concurrent)).toBe('busy');
+  expect(isThrottled(concurrent)).toBe(true);
 });
 
 test('R4: a late busy response cannot shorten a quota; cooldowns are model-specific', () => {
@@ -74,7 +84,11 @@ test('staggered slots survive shorter holds, respect per-worker deadlines, and a
   limits.hold('a', 100);
   await reserve(1400);
   await reserve(2200);
-  expect(delays).toEqual([400, 600, 1200]);
+  // The SDK has already scheduled its own request at +400ms.
+  expect(delays).toEqual([600, 800, 1200]);
+  limits.hold('a', 1000); // No SDK retry owns the first slot of a direct hold.
+  await reserve(0);
+  expect(delays.at(-1)).toBe(1000);
   await expect(limits.wait('b', 0, AbortSignal.abort(), () => {})).rejects.toThrow();
 });
 
@@ -133,6 +147,8 @@ test('only successful checkpoint and board tools save anchors, including across 
 });
 
 test('checkpoint names never end with a split surrogate; oversized summaries fail instead of truncating', () => {
+  expect(checkpointAnchor({ name: '  stage  ', summary: '  stage summary  ' })).toEqual({ name: 'stage', summary: 'stage summary' });
+  expect(checkpointAnchor({ name: 'read existing' })).toBeUndefined();
   const name = 'n'.repeat(79) + '\u{10400}tail';
   const summary = 's'.repeat(24_000);
   const record = { ...result('1', ''), toolName: 'checkpoint', ...checkpoint([], { name, summary }) };
@@ -259,6 +275,9 @@ test('resume only the interrupted request; output limits and tool calls are not 
   expect(isOverflow(cut, 200_000)).toBe(false);
   expect(isOverflow({ ...cut, content: assistant('tool').content }, 100_000)).toBe(false);
   expect(isOverflow({ ...overflow, errorMessage: '400 invalid', errorRequiresCompaction: true })).toBe(true);
+  expect(isOverflow({ ...overflow, errorMessage: 'Your input exceeds the context window' })).toBe(true);
+  expect(isOverflow({ ...overflow, errorMessage: 'opaque', errorId: create(Flag.ContextOverflow) })).toBe(true);
+  expect(isOverflow({ ...overflow, errorMessage: 'opaque', errorClassificationMessage: 'context_length_exceeded' })).toBe(true);
   expect(isOverflow({ ...overflow, errorMessage: throttle })).toBe(false);
   const outcome = await recoverOverflow(cut, {
     contextWindow: 100_000, compact: async () => true, resume: async () => success,
