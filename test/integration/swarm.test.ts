@@ -1,0 +1,87 @@
+import { expect, test } from 'bun:test';
+import { launchOmp } from './omp.ts';
+
+test('normal OMP chat stays untouched, then two disjoint writers start before the overlapping writer', async () => {
+  const release = Promise.withResolvers<void>();
+  const started: string[] = [];
+  const unexpected: unknown[] = [];
+  const assignments = [
+    { name: 'ui', paths: ['src/ui'], brief: 'Arayüz incelemesi UI_FIRST' },
+    { name: 'api', paths: ['src/api'], brief: 'API incelemesi API_SECOND' },
+    { name: 'style', paths: ['src/ui/form.ts'], brief: 'Form incelemesi STYLE_LAST' },
+  ];
+  let dispatched = 0;
+  await using cli = await launchOmp(['.'], async (request, index) => {
+    const names = request.tools.map(t => t.function.name);
+    if (index === 0) return { text: 'NormalChatReady' };
+    if (names.includes('swarm')) {
+      if (dispatched < assignments.length) {
+        return { tool: 'swarm', args: { action: 'add', ...assignments[dispatched++] } };
+      }
+      return { text: 'DagitimTamam' };
+    }
+    if (!names.includes('post_to_board')) return { text: 'NormalChat' };
+    if (request.messages.at(-1)?.role === 'tool') {
+      unexpected.push(request.messages.at(-1)?.content);
+      return { text: 'Unexpected worker continuation' };
+    }
+    const last = JSON.stringify(request.messages.filter(m => m.role === 'user').at(-1));
+    const task = assignments.find(a => last?.includes(a.brief.split(' ').at(-1)!));
+    if (!task) return { text: 'No further work' };
+    started.push(task.name);
+    if (task.name !== 'style') await release.promise;
+    return { tool: 'post_to_board', args: { status: 'done', message: `${task.name} tamamlandı`, wait: true } };
+  });
+  try {
+    await cli.screen(/fixture-parent/);
+    cli.send('Sıradan soru\r');
+    await cli.screen(/NormalChatReady/);
+    const original = cli.requests[0].tools.map(t => t.function.name);
+    expect(original).not.toContain('swarm');
+    expect(original).not.toContain('post_to_board');
+    cli.send('/swarm Ödeme formunu ve API bağlantısını incele\r');
+    await cli.until('parallel ui and api assignments', () => started.length >= 2 && dispatched === 3);
+    await cli.screen(/DagitimTamam/);
+    expect([...started].sort()).toEqual(['api', 'ui']);
+    release.resolve();
+    await cli.until('overlapping form assignment', () => started.includes('style'));
+    expect(started.at(-1)).toBe('style');
+    // Verify the actual tool round-trip, not just that dispatch reached the model.
+    cli.send('/swarm web\r');
+    const url = /http:\/\/127\.0\.0\.1:\d+\/[a-f0-9]{48}\//;
+    await cli.screen(url);
+    const base = cli.output.match(url)![0];
+    const response = await fetch(base + 'events', { signal: AbortSignal.timeout(4000) });
+    const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+    try {
+      let buf = '';
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) throw new Error('Dashboard stopped before the workers finished');
+        buf += chunk.value;
+        const end = buf.lastIndexOf('\n\n');
+        if (end < 0) continue;
+        const line = buf.slice(0, end).split('\n').findLast(s => s.startsWith('data: '));
+        buf = buf.slice(end + 2);
+        if (!line) continue;
+        const snapshot = JSON.parse(line.slice(6)) as {
+          members: { name: string; state: string }[];
+          posts: { author: string; body: string; stage?: string }[];
+        };
+        if (snapshot.members.some(m => m.state === 'working')) continue;
+        expect(unexpected).toEqual([]);
+        expect(snapshot.posts.filter(p => p.stage === 'done').map(p => p.body).sort())
+          .toEqual(['api tamamlandı', 'style tamamlandı', 'ui tamamlandı']);
+        break;
+      }
+    } finally { await reader.cancel(); }
+    cli.send('/swarm web stop\r');
+    await cli.screen(/Web paneli kapalı/);
+    expect(await fetch(base).then(r => r.ok, () => false)).toBe(false);
+    const coordinator = cli.requests.find(r => r.tools.some(t => t.function.name === 'swarm'))!;
+    expect(coordinator.tools.map(t => t.function.name)).toContain('read_board');
+    const workers = cli.requests.filter(r => r.tools.some(t => t.function.name === 'checkpoint') && !r.tools.some(t => t.function.name === 'swarm'));
+    expect(workers.length).toBeGreaterThanOrEqual(3);
+    for (const request of workers) expect(request.tools.map(t => t.function.name)).not.toContain('task');
+  } finally { release.resolve(); }
+}, 20000);
