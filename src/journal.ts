@@ -42,6 +42,28 @@ function replayable(event: BoardEvent, nextPost: number): boolean {
   }
 }
 
+type Branch = Pick<ExtensionContext["sessionManager"], "getSessionId" | "getLeafId"> & {
+  getEntry(id: string): { parentId: string | null } | undefined;
+};
+
+/** OMP can await work between moving the session leaf and emitting its after-hook. */
+export function branchWriter(manager: Branch, write: Board["save"]): Board["save"] {
+  const session = manager.getSessionId();
+  let anchor = manager.getLeafId();
+  return event => {
+    if (manager.getSessionId() !== session) return;
+    let cursor = manager.getLeafId();
+    while (cursor !== anchor) {
+      if (!cursor) return;
+      const entry = manager.getEntry(cursor);
+      if (!entry) return;
+      cursor = entry.parentId;
+    }
+    write(event);
+    anchor = manager.getLeafId();
+  };
+}
+
 /** Replay only the current branch's latest team, without resuming any live work. */
 export function restore(pi: ExtensionAPI, ctx: ExtensionContext): Board {
   const board = new Board();

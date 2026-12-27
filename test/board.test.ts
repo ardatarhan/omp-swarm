@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { Board, type BoardEvent, type Member, formatPost, mentions } from "../src/board.ts";
-import { restore } from "../src/journal.ts";
+import { branchWriter, restore } from "../src/journal.ts";
 
 function member(name: string, overrides: Partial<Member> = {}): Member {
   return {
@@ -223,6 +223,24 @@ test("subscribers see committed live changes without journal payloads, never rep
 });
 
 const entry = (data: BoardEvent, customType = "omp-swarm.v1") => ({ type: "custom", customType, data });
+
+test("an outgoing worker cannot append after navigation, even before session_tree arrives", () => {
+  let session = "left", leaf = "worker";
+  const parents: Record<string, string> = { worker: "root", assistant: "worker", sibling: "root" };
+  const persisted: unknown[] = [];
+  const writer = branchWriter({
+    getSessionId: () => session, getLeafId: () => leaf,
+    getEntry(id) { return { parentId: parents[id] ?? null }; },
+  }, event => persisted.push(event));
+  leaf = "assistant";
+  writer({ type: "title", title: "same path" });
+  leaf = "sibling";
+  writer({ type: "title", title: "private on wrong branch" });
+  session = "right";
+  leaf = "assistant";
+  writer({ type: "title", title: "private in wrong session" });
+  expect(persisted).toEqual([{ type: "title", title: "same path" }]);
+});
 
 function fromBranch(branch: unknown[], appended: unknown[] = []) {
   const api = { appendEntry(customType: string, data?: unknown) { appended.push({ customType, data }); } };

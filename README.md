@@ -21,6 +21,8 @@ Başka bir proje üzerinde çalışmak için o dizinden `omp -e /tam/yol/omp-swa
 @ui Düğmenin yüklenirken devre dışı kaldığını da kontrol et.
 ```
 
+Özel not göndermeden önce panoda ajanın adını kontrol edin. Örnekte isim `ui`. Ekipte olmayan bir isme yazdığınız `@isim mesaj` özel sayılmaz; OMP bunu normal girdi olarak işler.
+
 | Komut | İşlev |
 | --- | --- |
 | `/swarm` | Görev satırını hazırlar, tek başına ajan başlatmaz. |
@@ -57,7 +59,7 @@ OMP profilinin ajan dizinindeki `swarm.json` üst sınırı belirler. Projedeki 
 
 `ui-mobile` için önce tam ad, sonra `ui`, sonra `default` kullanılır. `model` bir `sağlayıcı/model` kimliği veya sıralı yedek listesidir. Belirtmezseniz koordinatörün modeli kullanılır. `spread` yükü sağlayıcılara dağıtır. `thinking`, `skills`, `tools`, `codemode` ve `max` rol başına ayarlanır. En fazla 12 işçi olabilir; duraklayan ve bekleyenler bu sayıya dahildir. Ayarlar yeni atamada tekrar okunur.
 
-Her çalışan model kendi kotasını kullanır. İlk işçiyle hazır bekleyen `monitor`, iş bitmeden ekip yaklaşık üç dakika hareketsiz kaldığında çalışır. Kısa ortak özet istiyorsanız görevde `narrator` isteyin. Bu iki gözlemci de uyandığında model kullanır. Görev tamamlanınca ekip takip işleri için bekler. Kayıtlı oturumu açmak yarım kalan araçları otomatik çalıştırmaz.
+Her çalışan model kendi kotasını kullanır. İlk işçiyle hazır bekleyen `monitor`, iş bitmeden ekip yaklaşık üç dakika hareketsiz kaldığında çalışır. Ortak özet için görevde `narrator` adını açıkça belirtin: `/swarm Ödeme sayfasını incele, özet için @narrator kullan.` Görevde bu adı kullanmak koordinatöre gözlemciyi ekleme izni verir. Bu iki gözlemci de uyandığında model kullanır. Görev tamamlanınca ekip takip işleri için bekler. Kayıtlı oturumu açmak yarım kalan araçları otomatik çalıştırmaz.
 
 ## Gizlilik
 

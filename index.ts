@@ -3,6 +3,7 @@ import { address, completions, parse, toolDelta } from './src/commands.ts';
 import { Dashboard, openBrowser } from './src/dashboard.ts';
 import { openDiff } from './src/diff.ts';
 import { compatible } from './src/host.ts';
+import { branchWriter } from './src/journal.ts';
 import { Swarm } from './src/swarm.ts';
 import { coordinatorTools } from './src/tools.ts';
 import { openBoard, widget } from './src/ui.ts';
@@ -14,6 +15,8 @@ export default function activate(pi: ExtensionAPI) {
   let dashboard: Dashboard | undefined;
   let unsubscribe: (() => void) | undefined;
   let generation = 0;
+  let outgoing: string | undefined;
+  let persist: Swarm['board']['save'] | undefined;
   let closing = Promise.resolve();
   let owned: string[] = [];
   let changing = Promise.resolve();
@@ -43,6 +46,7 @@ export default function activate(pi: ExtensionAPI) {
 
   function attach(swarm: Swarm) {
     const { ctx, board } = swarm;
+    persist = board.save;
     dashboard = new Dashboard(swarm);
     let completed = board.completed;
     unsubscribe?.();
@@ -62,15 +66,23 @@ export default function activate(pi: ExtensionAPI) {
     }
   }
 
-  async function release(reload = false) {
+  function beforeNavigation(_: unknown, ctx: ExtensionContext) {
+    if (ctx.agent.kind !== 'main' || !current || !persist) return;
+    outgoing = identity(current);
+    current.board.save = branchWriter(ctx.sessionManager, persist);
+  }
+
+  async function release(reloadKey?: string) {
     const old = current;
     const server = dashboard;
     unsubscribe?.();
     unsubscribe = undefined;
     current = dashboard = undefined;
+    outgoing = persist = undefined;
     if (!old) return closing;
+    old.board.save = () => {};
     if (old.ctx.mode === 'tui') old.ctx.ui.setWidget(tray, undefined);
-    const id = reload && old.active ? identity(old) : undefined;
+    const id = old.active ? reloadKey : undefined;
     closing = Promise.all([closing, server?.close(id), old.dispose()]).then(() => undefined);
     return closing;
   }
@@ -78,7 +90,8 @@ export default function activate(pi: ExtensionAPI) {
   async function bind(ctx: ExtensionContext, reload = false) {
     if (ctx.agent.kind !== 'main') return;
     const ticket = ++generation;
-    await release(reload);
+    const sameTip = reload && current && outgoing === identity(current);
+    await release(sameTip ? outgoing : undefined);
     if (ticket !== generation) return;
     const swarm = current = new Swarm(pi, ctx);
     attach(swarm);
@@ -90,6 +103,9 @@ export default function activate(pi: ExtensionAPI) {
   }
 
   pi.on('session_start', (_e, ctx) => bind(ctx));
+  pi.on('session_before_switch', beforeNavigation);
+  pi.on('session_before_tree', beforeNavigation);
+  pi.on('session_before_branch', beforeNavigation);
   pi.on('session_switch', (e, ctx) => bind(ctx, e.reason === 'resume' && !!e.previousSessionFile &&
     e.previousSessionFile === ctx.sessionManager.getSessionFile()));
   pi.on('session_tree', (_e, ctx) => bind(ctx));
@@ -98,7 +114,7 @@ export default function activate(pi: ExtensionAPI) {
   pi.on('session_shutdown', async (_e, ctx) => {
     if (ctx.agent.kind !== 'main') return;
     generation++;
-    await release(true);
+    await release(current && identity(current));
   });
 
   pi.registerCommand('swarm', {
@@ -134,7 +150,7 @@ export default function activate(pi: ExtensionAPI) {
         }
         case 'stop': {
           if (!swarm.active) return ctx.ui.notify('Etkin ekip yok.', 'info');
-          if (ctx.mode === 'tui' && !await ctx.ui.confirm('Ekibi durdur?', 'Çalışan ajanlar duracak. Geçmiş ve dosya değişiklikleri korunacak.')) return;
+          if (ctx.hasUI && !await ctx.ui.confirm('Ekibi durdur?', 'Çalışan ajanlar duracak. Geçmiş ve dosya değişiklikleri korunacak.')) return;
           if (current !== swarm) return;
           if (ctx.mode === 'tui') ctx.ui.setWidget(tray, undefined);
           await Promise.all([dashboard?.close(), swarm.stop(), setTools(false)]);
@@ -154,7 +170,7 @@ export default function activate(pi: ExtensionAPI) {
           }
           const fresh = !swarm.active;
           swarm.ctx = ctx;
-          swarm.allowNarrator = /(?:^|\s)@?narrator\b/i.test(request.goal);
+          swarm.allowNarrator = /(?:^|[\s"'`“‘(])@?narrator(?![\p{L}\p{N}_-])/iu.test(request.goal);
           await setTools(true);
           if (current !== swarm) return;
           try {
@@ -199,8 +215,8 @@ export default function activate(pi: ExtensionAPI) {
     current.board.record({ type: 'dispatch', state: 'warned' });
     return { continue: true, additionalContext: 'Henüz işçi atanmadı. swarm add ile bir işçi ata ya da mevcut işçiye post_to_board aracında @isim ile görev ver.' };
   });
-  pi.on('agent_end', async (event, ctx) => {
-    if (ctx.agent.kind !== 'main' || !current?.active || event.willContinue) return;
+  pi.on('agent_end', async (_event, ctx) => {
+    if (ctx.agent.kind !== 'main' || !current?.active) return;
     if (current.board.completed && owned.length) await setTools(false);
   });
 }
