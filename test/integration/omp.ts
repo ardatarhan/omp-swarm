@@ -71,17 +71,15 @@ export async function launchOmp(extensions: string[], script: Script, configure?
     const child = Bun.spawn([process.execPath, cli,
       '--no-extensions', ...extensions.flatMap(path => ['-e', resolve(path)]), '--model', 'fixture/fixture-parent',
       '--no-title', '--no-spotlight', '--no-prewalk', '--no-lsp', '--no-skills', '--no-context-files',
+      '-e', join(import.meta.dir, 'startup.ts'), '/fixture-started',
     ], { cwd, env: { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: home, TERM: 'xterm-256color',
       PI_CODING_AGENT_DIR: agent, OMP_SKIP_SETUP: '1', CI: '1', OMP_AUTH_ENCRYPT: '0',
       SWARM_FIXTURE: `${server.url}event` },
       terminal: { cols: 150, rows: 45, data(_, data) { output += decoder.decode(data, { stream: true }); } },
     });
     const terminal = child.terminal!;
-    let starting = !!process.env.SWARM_TEST_CLI;
-    async function until(label: string, ready: () => unknown) {
-      // Loading the isolated source SDK is slower than starting the bundled CLI on a cold cache.
-      const deadline = Date.now() + (starting ? 12000 : 5000);
-      starting = false;
+    async function until(label: string, ready: () => unknown, timeout = 5000) {
+      const deadline = Date.now() + timeout;
       while (!ready()) {
         const error = events.find(event => event.name === 'error');
         if (error || child.exitCode !== null || Date.now() > deadline) {
@@ -89,6 +87,18 @@ export async function launchOmp(extensions: string[], script: Script, configure?
         }
         await Bun.sleep(10);
       }
+    }
+    async function stop() {
+      child.kill('SIGKILL');
+      await child.exited;
+      terminal.close();
+    }
+    try {
+      // OMP runs CLI commands after enabling Enter, unlike the early model label.
+      await until('interactive startup', () => events.some(event => event.name === 'interactive'), 12000);
+    } catch (error) {
+      await stop();
+      throw error;
     }
     return {
       cwd, agent, requests, until, terminal,
@@ -100,9 +110,7 @@ export async function launchOmp(extensions: string[], script: Script, configure?
         return events.find(event => event.name === name)!;
       },
       async [Symbol.asyncDispose]() {
-        child.kill('SIGKILL');
-        await child.exited;
-        terminal.close();
+        await stop();
         await cleanup();
       },
     };
