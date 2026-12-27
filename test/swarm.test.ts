@@ -186,6 +186,47 @@ for (const order of ['abort-first', 'report-first'] as const) {
   });
 }
 
+for (const competing of ['read', 'wait'] as const) {
+  test(`a competing ${competing} between notification and delivery cannot duplicate a report`, async () => {
+    const { swarm, board, add, messages } = await fixture();
+    await add('api');
+    const first = swarm.waitForWorkers();
+    swarm.post('api', '@coordinator report-42', 'failed', false);
+    const other = competing === 'read' ? board.read(board.members.get('coordinator')!) : swarm.waitForWorkers();
+    expect(await other).toContain('report-42');
+    expect(await first).not.toContain('report-42');
+    expect(messages).toEqual([]);
+  });
+}
+
+test('a latest-page receipt above an unread cursor also wins the delivery race', async () => {
+  const { swarm, board, add, messages } = await fixture();
+  await add('api');
+  const waiting = swarm.waitForWorkers();
+  board.post('api', '@coordinator earlier report');
+  swarm.post('api', '@coordinator newer report', 'failed', false);
+  const lead = board.members.get('coordinator')!;
+  expect(board.read(lead, 0, 1, true)).toContain('newer report');
+  const result = await waiting;
+  expect(result).toContain('earlier report');
+  expect(result).not.toContain('newer report');
+  expect(messages).toEqual([]);
+});
+
+test('aborting after selection preserves the only wake for a pre-registration failure', async () => {
+  const { swarm, board, add, messages } = await fixture();
+  await add('api');
+  const abort = new AbortController();
+  const waiting = swarm.waitForWorkers(abort.signal);
+  const post = swarm.post('api', '@coordinator failure-42', 'failed', false);
+  abort.abort();
+  await expect(waiting).rejects.toThrow(/abort/i);
+  expect(messages).toHaveLength(1);
+  expect(messages[0]).toContain(`#${post.id}`);
+  expect(messages[0]).not.toContain('failure-42');
+  expect(board.read(board.members.get('coordinator')!)).toContain('failure-42');
+});
+
 test('changing a paused monitor model after restore arms only the new work', async () => {
   const { swarm, board, add, park, timers, tick } = await fixture();
   await add('api');
@@ -374,9 +415,10 @@ test('model switch refuses incoming messages before a closed mailbox can swallow
 
 test('a tools-limited role cannot accept integration even without an explicit readOnly flag', async () => {
   const { swarm, board, cwd, add, park } = await fixture();
-  writeFileSync(join(cwd, '.omp', 'swarm.json'), JSON.stringify({ models: { lead: { tools: ['read', 'grep'] } } }));
+  writeFileSync(join(cwd, '.omp', 'swarm.json'), JSON.stringify({ models: { lead: { thinking: 'high', tools: ['read', 'grep'] } } }));
   await add('lead');
   park('lead');
+  expect(board.members.get('lead')).toMatchObject({ level: 'high' });
   const request = { action: 'add', name: 'dev', workspace: 'copy', integrator: 'lead', brief: 'test' } as const;
   await expect(swarm.manage(request)).rejects.toThrow(/writable integrator/);
   expect(board.members.has('dev')).toBe(false);

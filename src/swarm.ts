@@ -35,7 +35,7 @@ export class Swarm {
   private owner?: CopyScope;
   private readonly lifetime = new AbortController();
   private readonly doneReports = new Set<string>();
-  private readonly waiters = new Set<(report: Post) => void>();
+  private readonly waiters = new Set<(report: Post, hubDelivery: boolean) => void>();
   private readonly states = new Map<string, Member['state']>();
   private readonly monitor;
   private readonly requestNarration;
@@ -192,8 +192,10 @@ export class Swarm {
   }
 
   private makeMember(name: string, brief: string, settings: MemberSettings): Member {
+    // Config validates the same spelling as OMP's string-valued Effort enum.
+    const level: `${Member['level']}` = settings.level ?? this.pi.getThinkingLevel() ?? 'off';
     return {
-      ...settings, name, brief, level: settings.level ?? this.pi.getThinkingLevel() ?? 'off', cwd: this.ctx.cwd,
+      ...settings, name, brief, level: level as Member['level'], cwd: this.ctx.cwd,
       state: 'waiting', stage: 'waiting', cursor: 0, started: Date.now(), activity: '',
     };
   }
@@ -271,13 +273,8 @@ export class Swarm {
         const notify = this.waiters.values().next().value;
         if (notify) {
           this.waiters.delete(notify);
-          notify(post);
-        } else if (!hubDelivery) {
-          // A registered Hub turn already wakes its owner. Only pre-registration failures need this.
-          this.pi.sendMessage({ customType: 'swarm-mention', display: false,
-            content: `Public report #${post.id} for @coordinator. Use read_board to review it.` },
-          { triggerTurn: true, deliverAs: 'aside' });
-        }
+          notify(post, hubDelivery);
+        } else if (!hubDelivery) this.wakeCoordinator(post);
       } else if (!observer(name)) {
         const m = this.member(name);
         if (m.state === 'paused') {
@@ -289,6 +286,13 @@ export class Swarm {
       }
     }
     return post;
+  }
+
+  /** A registered Hub turn already wakes its owner. Only pre-registration failures need this. */
+  private wakeCoordinator(post: Post) {
+    this.pi.sendMessage({ customType: 'swarm-mention', display: false,
+      content: `Public report #${post.id} for @coordinator. Use read_board to review it.` },
+    { triggerTurn: true, deliverAs: 'aside' });
   }
 
   private busy() {
@@ -308,25 +312,33 @@ export class Swarm {
     const busy = this.busy();
     if (!busy.length) return `Workers parked.\n${this.board.read(lead)}`;
     const report = Promise.withResolvers<Post>();
+    const unread = (id: number) => id > lead.cursor && !lead.delivered?.includes(id);
+    let fallback: Post | undefined;
+    const notify = (post: Post, hubDelivery: boolean) => {
+      if (!hubDelivery) fallback = post;
+      report.resolve(post);
+    };
     const abort = () => {
-      this.waiters.delete(report.resolve);
+      this.waiters.delete(notify);
       report.reject(cancel.reason);
     };
     cancel.addEventListener('abort', abort, { once: true });
-    this.waiters.add(report.resolve);
+    this.waiters.add(notify);
     try {
       const idle = Promise.all(busy.map(m => this.pool.idle(m.name)));
       const result = await Promise.race([report.promise, idle]);
       cancel.throwIfAborted();
-      if (!Array.isArray(result)) {
+      if (!Array.isArray(result) && unread(result.id)) {
         this.board.delivered(lead, [result.id]);
         return formatPost(result);
       }
       const state = this.busy().length ? 'Worker activity changed.' : 'Workers parked.';
       return `${state}\n${this.board.read(lead)}`;
     } finally {
-      this.waiters.delete(report.resolve);
+      this.waiters.delete(notify);
       cancel.removeEventListener('abort', abort);
+      // A cancelled wait may have been selected but never returned the report.
+      if (fallback && this.active && unread(fallback.id)) this.wakeCoordinator(fallback);
     }
   }
 
