@@ -1,0 +1,273 @@
+import { afterEach, expect, jest, test } from 'bun:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { ExtensionContext } from '@oh-my-pi/pi-coding-agent';
+import { stripVTControlCharacters as plain } from 'node:util';
+import type { AgentMessage } from '@oh-my-pi/pi-agent-core';
+import { visibleWidth } from '@oh-my-pi/pi-tui/text/width';
+import { AgentDetail, trajectory } from '../src/agent-detail.ts';
+import { beeSprite, graphicsSupported } from '../src/bees.ts';
+import { Board } from '../src/board.ts';
+import { BoardView, layout, widget } from '../src/ui.ts';
+
+const privateHistory = [
+  { role: 'user', content: 'Özel soru', timestamp: 1 },
+  { role: 'assistant', content: [
+    { type: 'thinking', thinking: 'hidden reasoning', thinkingSignature: 'hidden signature' },
+    { type: 'text', text: 'Özel yanıt', textSignature: 'signature' },
+    { type: 'toolCall', id: 'one', name: 'read', arguments: { path: 'src/蜂.ts' } },
+    { type: 'toolCall', id: 'two', name: 'grep', arguments: { pattern: '蜂' } },
+  ], timestamp: 2 },
+  { role: 'toolResult', toolName: 'grep', toolCallId: 'two', isError: false, timestamp: 3,
+    content: [{ type: 'text', text: 'match' }] },
+  { role: 'toolResult', toolName: 'read', toolCallId: 'one', isError: true, timestamp: 4,
+    content: [{ type: 'text', text: 'Result preview\nread failed\r\n\x1b[8munderlying text' }], details: { secret: 'internal details' } },
+] as AgentMessage[];
+
+const views: BoardView[] = [];
+afterEach(() => { for (const view of views.splice(0)) view.dispose(); });
+function fixture(graphics = false, focus?: 'agents') {
+  const board = new Board();
+  board.record({ type: 'start', title: 'Ödeme\x1b[2J', goal: 'İki boyutu doğrula\x07' });
+  for (const name of ['coordinator', 'monitor', 'narrator', 'api', 'ui', 'test']) {
+    board.update({ name, state: name === 'ui' ? 'working' : 'waiting', stage: 'waiting', started: Date.now(), cursor: 0,
+      brief: `İş: ${name}`, tools: ['read', 'grep'], cwd: '', model: 'mock/demo', level: 'off', activity: '',
+      error: name === 'ui' ? 'raw failure' : undefined });
+  }
+  board.plan = { goal: { title: 'Ödemeyi yenile', line: 'Mobil ekranlar' },
+    tasks: { api: 'Tekle', ui: 'Form', test: 'Doğrula' }, threads: [
+      { id: 'api', title: 'İstekler', goal: '', tasks: ['api'] },
+      { id: 'form', title: 'Mobil form', goal: '', tasks: ['ui', 'test'] },
+    ] };
+  board.post('api', 'Hazır', 'done');
+  board.post('ui', 'Güncelliyorum\nİkinci satır', 'working');
+  board.post('test', '@ui Seçici?\x1b[2J\u202e\x07' + '界'.repeat(200), 'blocked');
+  board.narration = { running_summary: 'Seçici bekleniyor', as_of_seq: 3 };
+  board.record({ type: 'history', name: 'ui', messages: privateHistory });
+  let height = 36, closed = false, changes = 0;
+  const view = new BoardView(board, { rows: () => height, graphics, focus,
+    close: () => { closed = true; }, refresh: () => { changes++; } });
+  views.push(view);
+  const screen = (width = 120, rows = 36) => {
+    height = rows;
+    const lines = view.render(width);
+    expect(lines.length).toBe(rows);
+    for (const line of lines) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+      expect(line.replace(/\x1b\[[\d;]*m/g, '')).not.toMatch(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/);
+    }
+    return plain(lines.join('\n'));
+  };
+  return { board, view, screen, press: (...keys: string[]) => { for (const key of keys) view.handleInput(key); },
+    get closed() { return closed; }, get changes() { return changes; } };
+}
+
+test('narrow or short screens keep just the focused panel and fit Unicode into terminal cells', () => {
+  expect(layout(44, 28)).toBe('focus');
+  expect(layout(120, 8)).toBe('focus');
+  expect(layout(120, 36)).toBe('columns');
+  for (const graphics of [false, true]) {
+    const { screen, board } = fixture(graphics);
+    for (const [w, h] of [[1, 1], [8, 2], [20, 7], [44, 20], [53, 35], [54, 14], [68, 25], [120, 36]]) {
+      const frame = screen(w, h);
+      if (w < 54 || h < 14) expect(frame).not.toMatch(/Genel bakış|Ekip/);
+      const status = widget(board, w);
+      expect(visibleWidth(status)).toBeLessThanOrEqual(w);
+      expect(plain(status)).not.toMatch(/[\n\r\x07]|Özel|raw failure/);
+    }
+    expect(plain(widget(board, 120))).toMatch(/1\/3.*1 engel/);
+  }
+});
+
+test('grouped progress prioritizes the blocker and keeps worker counts independent of observers', () => {
+  const { board, screen } = fixture();
+  const full = screen();
+  expect(full).toMatch(/Ödemeyi yenile.*Mobil ekranlar/);
+  expect(full).toMatch(/1\/3 tamamlandı.*1 engel/);
+  expect(full).toMatch(/Mobil form.*1?0\/2.*test.*#3[\s\S]*İstekler.*1\/1/);
+  expect(full).toContain('Seçici bekleniyor');
+  expect(full).toMatch(/Ekip[\s\S]*Mesajlar[\s\S]*› #3[\s\S]*Mesaj · #3/);
+  expect(full).not.toMatch(/Özel|raw failure|hidden|signature|internal details/);
+  expect(screen(54, 20)).toMatch(/Mobil form.*#3/);
+  board.post('test', 'Çözüldü', 'done');
+  expect(screen()).not.toMatch(/Seçici bekleniyor|1 engel/);
+  board.record({ type: 'dispatch', state: 'pending', goal: 'Yeni pencere' });
+  expect(screen()).not.toContain('Genel bakış');
+  board.post('coordinator', '@ui Yeniden bak');
+  expect(screen()).toMatch(/Yeni pencere[\s\S]*0\/1 tamamlandı/);
+  expect(screen()).not.toContain('Mobil form');
+});
+
+test('navigation pins the post number across resize, live traffic, zoom, filters and local detail', () => {
+  const f = fixture();
+  const { screen, press, board } = f;
+  screen();
+  press('k');
+  board.post('api', 'Dördüncü');
+  expect(screen(44, 20)).toContain('› #2');
+  press('\r');
+  expect(screen(44, 20)).toMatch(/Mesaj · #2[\s\S]*İkinci satır/);
+  press('\x1b', 'p');
+  const filtered = screen();
+  expect(filtered).toMatch(/Genel bakış[\s\S]*Dördüncü[\s\S]*Mesajlar · 1–2 \/ 2 · @ui[\s\S]*› #2[\s\S]*#3/);
+  expect(filtered.split('Mesajlar')[1]).not.toContain('Dördüncü');
+  press('z');
+  expect(screen()).not.toMatch(/Genel bakış|Ekip/);
+  press('\x1b', 'o');
+  expect(screen()).toMatch(/ui[\s\S]*İş: ui[\s\S]*read, grep[\s\S]*Özel soru[\s\S]*Özel yanıt/);
+  press('\x1b');
+  expect(screen()).toContain('› #2');
+  press('p', 'f');
+  expect(screen()).toContain('› #4');
+  press('\x1b[A', '\x1b[B', 'j');
+  expect(screen()).toContain('› #4');
+  press('\x1b');
+  expect(f.closed).toBe(true);
+  f.view.dispose();
+  const calls = f.changes;
+  board.post('api', 'Kapandı');
+  expect(f.changes).toBe(calls);
+});
+
+test('retired members are hidden, can be shown last, and keep their posts and detail', () => {
+  const { board, screen, press } = fixture(false, 'agents');
+  screen(44, 20);
+  press('j');
+  expect(screen(44, 20)).toMatch(/› api/);
+  board.update({ ...board.members.get('api')!, state: 'killed' });
+  expect(screen(44, 20)).toMatch(/› coordinator/);
+  expect(screen(44, 20)).not.toContain('api');
+  press('x', 'G');
+  expect(screen(44, 20)).toMatch(/› api.*×/);
+  press('\r');
+  expect(screen()).toContain('İş: api');
+  press('\x1b', '\t');
+  expect(screen(44, 20)).toContain('Hazır');
+});
+
+test('trajectory pairs interleaved results by call ID, omits hidden blocks and folds locally', () => {
+  const steps = trajectory(privateHistory);
+  expect(steps.map(s => s.kind)).toEqual(['input', 'reply', 'tool', 'tool']);
+  expect(steps[2].result).toBe('error');
+  expect(steps[2].expanded).toContain('Result preview\nread failed');
+  expect(steps[3].expanded).toContain('match');
+  expect(JSON.stringify(steps)).not.toMatch(/reasoning|signature|internal details|\\u001b/);
+  const { press, screen } = fixture();
+  press('k', 'o');
+  expect(screen()).toMatch(/× read\(path: src\/蜂.ts\)/);
+  expect(screen()).not.toContain('Result preview');
+  press('\x1b[1;5F', 'k', ' ');
+  expect(screen()).toContain('Result preview');
+  press('\x0f');
+  expect(screen()).toMatch(/Result preview[\s\S]*match/);
+  press('j', '\x0f');
+  expect(screen(44, 9)).toContain('› × read');
+  expect(screen()).not.toContain('Result preview');
+  for (const [w, h] of [[32, 12], [22, 7], [8, 2]]) screen(w, h);
+});
+
+test('only visible busy sprites request 200ms redraws and close releases the timer', () => {
+  jest.useFakeTimers();
+  try {
+    const text = fixture();
+    text.screen();
+    const f = fixture(true);
+    const before = f.view.render(120);
+    jest.advanceTimersByTime(199);
+    expect(f.changes).toBe(0);
+    jest.advanceTimersByTime(1);
+    expect(text.changes).toBe(0);
+    expect(f.changes).toBe(1);
+    expect(f.view.render(120)).not.toEqual(before);
+    f.press('z');
+    f.screen();
+    jest.advanceTimersByTime(400);
+    expect(f.changes).toBe(1);
+    f.press('z');
+    f.board.update({ ...f.board.members.get('ui')!, state: 'waiting' });
+    const waiting = f.view.render(120);
+    const idle = f.changes;
+    jest.advanceTimersByTime(400);
+    expect(f.changes).toBe(idle);
+    expect(f.view.render(120)).toEqual(waiting);
+    f.board.update({ ...f.board.members.get('ui')!, state: 'working' });
+    f.screen();
+    f.view.dispose();
+    expect(jest.getTimerCount()).toBe(0);
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test('compact group rows align two-digit scores and reserve room for long blocker names', () => {
+  const { board, screen } = fixture();
+  const names = Array.from({ length: 7 }, (_, i) => `dev${i}`);
+  const owner = 'long-worker-name-for-the-layout';
+  for (const name of [...names, owner]) {
+    board.update({ ...board.members.get('test')!, name });
+    board.post(name, 'Verified', 'done');
+  }
+  board.post('test', 'Done', 'done');
+  board.post('ui', 'Done', 'done');
+  board.post(owner, 'Bekliyor', 'blocked');
+  board.plan!.threads[1].tasks.push(...names, owner);
+  for (const name of [...names, owner]) board.plan!.tasks[name] = name;
+  for (const width of [54, 68, 80, 120]) {
+    const rows = screen(width, 42).split('\n').filter(line => line.includes('■'));
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatch(/■{10}  9\/10 +long.* Engel #14/);
+    expect(rows[1]).toMatch(/■ +1\/1/);
+    expect(visibleWidth(rows[0].split('9/10')[0])).toBe(visibleWidth(rows[1].split('1/1')[0]));
+  }
+});
+
+test('agent run time ends at the first transition out of working, not a later cursor update', () => {
+  const { board } = fixture();
+  const member = { ...board.members.get('ui')!, state: 'waiting' as const, started: 1000 };
+  board.update(member);
+  const entry = (time: number, state: 'working' | 'waiting') => ({
+    timestamp: new Date(time).toISOString(), type: 'custom', customType: 'omp-swarm.v1',
+    data: { type: 'member', member: { ...member, state } },
+  });
+  const ctx = { sessionManager: { getBranch: () => [
+    entry(1000, 'working'), entry(5000, 'waiting'), entry(65000, 'waiting'),
+  ] } } as unknown as ExtensionContext;
+  const detail = new AgentDetail(board, 'ui', ctx);
+  expect(plain(detail.render(100, 36).join('\n'))).toMatch(/bekliyor · 4 sn · 4 adım/);
+});
+
+test('small cards retain the model version and mention the last public post independently', () => {
+  const { board, screen } = fixture(true);
+  board.update({ ...board.members.get('ui')!, model: 'provider/claude-sonnet-5-6' });
+  const roster = screen(90, 52).split('Ekip')[1].split('Mesajlar')[0];
+  expect(roster).toContain('sonnet-5-6');
+  expect(roster).toContain('son mesaj #2');
+});
+
+test('overview shows only captions and numbers for validated screenshot paths', () => {
+  const { board } = fixture();
+  const cwd = mkdtempSync(join(tmpdir(), 'swarm-reel-'));
+  try {
+    const path = join(cwd, 'before.png');
+    writeFileSync(path, Buffer.from('89504e470d0a1a0a', 'hex'));
+    board.post('ui', `Screenshot: ${path} | Önce`);
+    const view = new BoardView(board, { ctx: { cwd } as ExtensionContext, graphics: false,
+      rows: () => 36, close() {}, refresh() {} });
+    views.push(view);
+    const overview = plain(view.render(120).join('\n')).split('Ekip')[0];
+    expect(overview).toContain('#4 Önce');
+    expect(overview).not.toContain(path);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('graphic terminals show colored sprites, distinct wings and a stationary waiting pose', () => {
+  expect(graphicsSupported({ TERM: 'xterm-kitty' })).toBe(true);
+  expect(graphicsSupported({ TERM: 'xterm-kitty', PI_FORCE_IMAGE_PROTOCOL: 'none' })).toBe(false);
+  expect(beeSprite(1, 1)).not.toEqual(beeSprite(1, 2));
+  expect(beeSprite(0, 0)).not.toEqual(beeSprite(1, 0));
+  expect(fixture(true).screen()).toMatch(/[▀▄][\s\S]*coordinator.*♛/);
+  expect(fixture(false).screen()).not.toMatch(/[▀▄]/);
+});
