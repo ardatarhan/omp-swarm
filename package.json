@@ -1,13 +1,26 @@
 {
-  "name": "omp-swarm",
-  "version": "0.1.0",
-  "description": "Shared agent board for Oh My Pi",
+  "name": "@ardatarhan/omp-swarm",
+  "version": "0.1.1",
+  "description": "Coordinate coding agents in Oh My Pi with a shared terminal board, per-worker permissions and a local web dashboard.",
+  "homepage": "https://ardatarhan.github.io/omp-swarm/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ardatarhan/omp-swarm.git"
+  },
+  "bugs": "https://github.com/ardatarhan/omp-swarm/issues",
+  "keywords": ["oh-my-pi", "omp", "omp-plugin", "multi-agent", "coding-agents", "terminal", "bun"],
+  "publishConfig": {
+    "access": "public"
+  },
   "license": "MIT",
   "type": "module",
   "omp": {
     "extensions": ["./index.ts"]
   },
-  "files": ["index.ts", "src", "resources", "web", "host", "LICENSE", "README.md"],
+  "bin": {
+    "omp-swarm-setup": "host/setup.ts"
+  },
+  "files": ["index.ts", "src", "resources", "web", "host", "bun.lock", "LICENSE", "README.md"],
   "scripts": {
     "check": "tsc --noEmit",
     "host:install": "bun host/install.ts",

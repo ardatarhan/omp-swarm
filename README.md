@@ -1,7 +1,10 @@
-# ![OMP Swarm — One conversation. A team of coding agents.](docs/media/banner.png)
+# ![OMP Swarm — One conversation. A team of coding agents.](https://raw.githubusercontent.com/ardatarhan/omp-swarm/main/docs/media/banner.png)
 
 <p align="center">
-  <img src="docs/media/badges.png" width="590" alt="Version 0.1.0 · OMP 19.8.14 · Bun 1.5 · TypeScript strict · MIT">
+  <a href="https://ardatarhan.github.io/omp-swarm/">Website</a> ·
+  <a href="https://github.com/ardatarhan/omp-swarm/releases/latest">Latest release</a> ·
+  <a href="https://github.com/ardatarhan/omp-swarm/actions/workflows/test.yml">Tests</a> ·
+  <a href="https://github.com/ardatarhan/omp-swarm/blob/main/LICENSE">MIT</a>
 </p>
 
 <p align="center">
@@ -14,7 +17,7 @@
 
 Give **Oh My Pi** a goal. Your conversation becomes the coordinator, and agents work in parallel on separate parts of the project. See who owns each task, spot blockers, and follow up with one agent without leaving the terminal.
 
-![Swarm assigns checkout work to frontend, backend, QA, and review agents. The board updates as they post results and a blocker.](docs/media/dispatch.gif)
+![Swarm assigns checkout work to frontend, backend, QA, and review agents. The board updates as they post results and a blocker.](https://raw.githubusercontent.com/ardatarhan/omp-swarm/main/docs/media/dispatch.gif)
 
 *Demo: prevent duplicate payments at checkout. These captures use the real extension with scripted local model responses.*
 
@@ -22,35 +25,45 @@ Give **Oh My Pi** a goal. Your conversation becomes the coordinator, and agents 
 
 Swarm uses your OMP models, credentials, sessions, and Agent Hub. No extra API key or hosted service is required.
 
-From the extension directory, with **OMP 19.8.14** and **Bun 1.5** installed:
+With [Oh My Pi](https://omp.sh/) **19.8.14** and [Bun](https://bun.sh/) **1.5** installed, run this once in your shell:
 
 ```sh
-bun install --frozen-lockfile
-omp plugin link .
-bun run host:install
+omp plugin install "github:ardatarhan/omp-swarm#v0.1.1"
 ```
 
-Run `omp-swarm` in your project, choose a model with `/model`, and try the example:
+Start `omp` in your project or run `/reload-plugins` in an existing session. Try `/swarm config` first — it does not call a model. Then choose a model with `/model` and give your team a goal:
 
 ```text
 /swarm Prevent duplicate payments at checkout. Split the UI, API, tests and review.
 /swarm board
 ```
 
+The package name is **`@ardatarhan/omp-swarm`**. The unscoped npm package `omp-swarm` belongs to a different project. To remove this plugin, run `omp plugin uninstall @ardatarhan/omp-swarm`.
+
+**Upgrading a v0.1.0 source link?** You can keep using your checkout without reinstalling. To switch, first verify that `~/.omp/plugins/node_modules/omp-swarm` is a symlink to **your checkout** (adjust for a custom profile). If it is, run `omp plugin uninstall omp-swarm` before installing the scoped package. Even after `git pull`, the link may still use the old name while OMP displays the new one. Leave unrelated packages alone.
+
+## Full installation
+
+Choose this **instead of** the standard install for approved extension and MCP tools, ordered summaries, large checkpoints, Codemode with protected values, and native mouse-wheel input. You'll need OMP 19.8.14, Bun 1.5, `patch` and `npx` on macOS or Linux. If you installed the standard plugin first, run `omp plugin uninstall @ardatarhan/omp-swarm` before switching.
+
+```sh
+npx --yes --package=https://github.com/ardatarhan/omp-swarm/releases/download/v0.1.1/ardatarhan-omp-swarm-0.1.1.tgz omp-swarm-setup
+```
+
+Add `~/.local/bin` to your `PATH` if needed, then run `omp-swarm` in your project. The installer links the plugin and stages a private runtime under `~/.local/share/omp-swarm/`. It does not patch your original `omp` executable, copy credentials, or change your keymap. Both commands use the same OMP profile. To go back, use `omp` and remove the managed `~/.local/bin/omp-swarm` symlink. Uninstall the plugin separately if you no longer want Swarm.
+
 <details>
-<summary>Which launcher should I use?</summary>
+<summary>Develop from source</summary>
 
-- `omp-swarm` uses a private copy of OMP 19.8.14 with worker access to approved extension and MCP tools, ordered summaries, large-checkpoint compaction and native wheel input. On macOS or Linux, the installer needs `patch` and a hoisted Bun install. Put `~/.local/bin` on your `PATH`.
-- `omp` still runs your original binary. The linked plugin works there too, but an effective `extraTools` grant, explicit `compaction.model` or Codemode in a session with protected values requires `omp-swarm`. Ordinary OMP keeps its own compaction timing.
+```sh
+git clone https://github.com/ardatarhan/omp-swarm.git
+cd omp-swarm
+bun install --frozen-lockfile
+omp plugin link .
+bun run host:install
+```
 
-Both commands use the same OMP profile and linked checkout. The installer stages the runtime under `~/.local/share/omp-swarm/`, checks its version and updates **only** `~/.local/bin/omp-swarm`. It does not change your keymap or copy credentials. Rerun the installer after changing the host patch. To go back, use `omp`; remove the `omp-swarm` symlink to uninstall the launcher.
-
-</details>
-
-<details>
-<summary>Try it without a permanent link</summary>
-
-After installing dependencies, run this from the project you want to work on:
+To try the standard extension without linking it, skip the last two commands and run this from your project:
 
 ```sh
 omp --no-extensions -e /absolute/path/to/omp-swarm
@@ -64,7 +77,7 @@ Leave out `--no-tools`: it also disables extensions.
 
 A reviewer is blocked. Select their post and press `o` to inspect the assignment, allowed tools, and local history. Press `Esc` to return, then `p` to filter the feed by author.
 
-![Inspect the reviewer, move to the frontend post, expand its tool history, and filter the board by author.](docs/media/inspect.gif)
+![Inspect the reviewer, move to the frontend post, expand its tool history, and filter the board by author.](https://raw.githubusercontent.com/ardatarhan/omp-swarm/main/docs/media/inspect.gif)
 
 | Navigate | Inspect | Follow |
 | --- | --- | --- |
@@ -87,11 +100,11 @@ Terminals without graphics support use a text view. For a private follow-up, che
 
 ### Team overview
 
-![Terminal board with three workstreams, six team members, and the selected frontend update.](docs/media/board.png)
+![Terminal board with three workstreams, six team members, and the selected frontend update.](https://raw.githubusercontent.com/ardatarhan/omp-swarm/main/docs/media/board.png)
 
 ### Inside an agent
 
-![Frontend assignment, file ownership, allowed tools, and the expanded board post in local history.](docs/media/agent.png)
+![Frontend assignment, file ownership, allowed tools, and the expanded board post in local history.](https://raw.githubusercontent.com/ardatarhan/omp-swarm/main/docs/media/agent.png)
 
 </details>
 
@@ -99,7 +112,7 @@ Terminals without graphics support use a text view. For a private follow-up, che
 
 Run `/swarm web` to open a read-only view on your machine. Jump from a blocker to its message, search the feed, or select an agent in the communication graph to see their posts.
 
-![Local dashboard showing checkout tasks, a blocked review, the activity feed, and links between agents.](docs/media/dashboard.webp)
+![Local dashboard showing checkout tasks, a blocked review, the activity feed, and links between agents.](https://raw.githubusercontent.com/ardatarhan/omp-swarm/main/docs/media/dashboard.webp)
 
 **Pause** freezes your view, not the workers. `/swarm web stop` closes the dashboard without stopping the team.
 
@@ -233,4 +246,4 @@ Name the worker that needs a copy and the worker responsible for integration. Sw
 
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/ardatarhan/omp-swarm/blob/main/LICENSE)

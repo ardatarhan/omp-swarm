@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "omp-swarm",
+      "name": "@ardatarhan/omp-swarm",
       "dependencies": {
         "quickjs-emscripten": "0.32.0",
       },

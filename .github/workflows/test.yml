@@ -23,9 +23,17 @@ jobs:
       - run: bun run check
       - name: Unit tests and stock OMP integration
         run: bun test --timeout 30000
-      - name: Test the side-by-side host with local providers
+      - name: Install the packed release and test the side-by-side host
         run: |
-          bun run host:install
+          export PATH="$PWD/node_modules/.bin:$PATH"
+          archive=$(npm pack --silent --pack-destination "$RUNNER_TEMP")
+          export HOME="$RUNNER_TEMP/swarm-home"
+          mkdir -p "$HOME"
+          (
+            cd "$HOME"
+            npx --yes --package="file:$RUNNER_TEMP/$archive" omp-swarm-setup
+            omp plugin doctor --load-extensions
+          )
           host_dir=$(dirname "$(readlink "$HOME/.local/bin/omp-swarm")")
           export SWARM_TEST_CLI="$host_dir/node_modules/@oh-my-pi/pi-coding-agent/src/cli.ts"
           bun test --timeout 30000 test/integration
