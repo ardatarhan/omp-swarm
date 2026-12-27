@@ -51,13 +51,15 @@ test.skipIf(!process.env.SWARM_TEST_CLI)('worker scripts use live extension gran
   expect(await cli.event('catalog_price:pear')).toMatchObject({ item: 'pear' });
 }, 20000);
 
-test.skipIf(!!process.env.SWARM_TEST_CLI)('ordinary OMP rejects unavailable host capabilities before model use', async () => {
-  await using cli = await launchOmp(['.'], () => ({ text: 'Unexpected model request' }));
-  await cli.screen(/fixture-parent/);
-  for (const config of [{ extraTools: ['catalog_price'] }, { compaction: { model: [] } }]) {
-    await writeFile(join(cli.agent, 'swarm.json'), JSON.stringify(config));
+// Each profile produces the same notification. A terminal diff need not redraw identical text.
+for (const config of [{ extraTools: ['catalog_price'] }, { compaction: { model: [] } }]) {
+  test.skipIf(!!process.env.SWARM_TEST_CLI)(`stock OMP rejects ${Object.keys(config)[0]} before model use`, async () => {
+    await using cli = await launchOmp(['.'], () => ({ text: 'Unexpected model request' }), async agent => {
+      await writeFile(join(agent, 'swarm.json'), JSON.stringify(config));
+    });
+    await cli.screen(/fixture-parent/);
     cli.send('/swarm Check my project\r');
     await cli.screen(/Use the omp-swarm launcher/);
-  }
-  expect(cli.requests).toEqual([]);
-}, 15000);
+    expect(cli.requests).toEqual([]);
+  }, 15000);
+}
