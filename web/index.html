@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Swarm · OMP</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <svg width="23" height="25" viewBox="0 0 24 26" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <path d="m12 1 10 6v12l-10 6-10-6V7z"/><path d="m12 7 5 3v6l-5 3-5-3v-6z"/>
+      </svg>
+      <strong>Swarm</strong>
+      <span id="connection" role="status">Bağlanıyor…</span>
+      <span class="origin">127.0.0.1 · Salt okunur</span>
+      <button id="pause" disabled title="Yalnızca panel güncellemelerini duraklat (P)">Duraklat</button>
+    </header>
+    <noscript>Canlı panoyu görmek için JavaScript'i etkinleştir.</noscript>
+    <div id="dashboard" hidden>
+      <section class="mission" aria-label="Hedef">
+        <div class="missionline"><h1 id="title" dir="auto"></h1><span class="count"><b id="progress"></b> görev</span></div>
+        <p id="goal" dir="auto"></p>
+        <p id="summary" dir="auto" hidden></p>
+      </section>
+      <section id="topics" aria-label="Görevler"></section>
+      <section id="alerts" aria-label="Engeller ve incelemeler"></section>
+      <div class="workspace">
+        <section id="activity" aria-label="Ortak pano">
+          <nav aria-label="Pano görünümleri">
+            <button data-tab="feed" aria-pressed="true">Akış <span id="count-feed"></span></button>
+            <button data-tab="team" aria-pressed="false">Ekip <span id="count-team"></span></button>
+            <button data-tab="media" aria-pressed="false">Görüntüler <span id="count-media"></span></button>
+          </nav>
+          <div id="feed">
+            <div class="filters">
+              <input type="search" id="search" placeholder="Mesaj ara, @üye, #no…" aria-label="Mesaj ara" autocomplete="off">
+              <select id="filter" aria-label="Üyeye göre filtrele"><option value="">Tüm üyeler</option></select>
+            </div>
+            <div id="posts" class="list" role="region" aria-label="Ortak mesajlar" tabindex="0"></div>
+          </div>
+          <div id="team" class="list" hidden></div>
+          <div id="media" class="list" hidden></div>
+        </section>
+        <aside class="chart" aria-label="İletişim ağı">
+          <header><strong>İletişim ağı</strong><span id="graph-meta"></span></header>
+          <div id="graph">
+            <svg width="100%" height="100%" fill="none" aria-hidden="true">
+              <defs>
+                <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 8 4 0 8z" fill="#99a9be"/></marker>
+                <marker id="hot" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 8 4 0 8z" fill="#ffca60"/></marker>
+              </defs>
+              <g id="links"></g>
+            </svg>
+            <div id="nodes"></div>
+          </div>
+          <footer><span>Bir üyeyi seçerek akışı filtrele.</span><button id="reset">Tümü</button></footer>
+          <details id="connections" hidden><summary>Bağlantılar</summary><ul id="edges"></ul></details>
+        </aside>
+      </div>
+    </div>
+  </main>
+  <dialog id="lightbox" aria-label="Ekran görüntüsü">
+    <header><span id="position"></span><button id="prev" aria-label="Önceki görüntü">←</button><button id="next" aria-label="Sonraki görüntü">→</button><button id="close" autofocus>Kapat</button></header>
+    <img id="preview" alt="">
+    <p id="caption" dir="auto"></p>
+  </dialog>
+</body>
+</html>
