@@ -5,6 +5,7 @@ import { beeFrameMs, beeName, beeSprite, graphicsSupported } from './bees.ts';
 import { observer, type Board, type Member, type Post } from './board.ts';
 import { openDiff } from './diff.ts';
 import { buildOverview, type OverviewView } from './overview.ts';
+import type { Swarm } from './swarm.ts';
 
 export function layout(width: number, height: number): 'focus' | 'columns' {
   return width < 54 || height < 14 ? 'focus' : 'columns';
@@ -87,6 +88,8 @@ type Options = {
   graphics: boolean;
   focus?: 'agents';
   ctx?: ExtensionContext;
+  overviewDir?: string;
+  grantedTools?: Swarm['grantedTools'];
 };
 function windowStart(selected: number, total: number, size: number) {
   return clamp(selected - Math.floor(size / 2), total - size);
@@ -138,7 +141,8 @@ export class BoardView {
     if (this.overview) return this.overview;
     const now = Date.now(), staleMs = 180_000;
     const { board } = this;
-    const { view } = buildOverview(board, { now, staleMs, imageRoots: this.options.ctx ? [this.options.ctx.cwd] : [] });
+    const { overviewDir } = this.options;
+    const { view } = buildOverview(board, { now, staleMs, imageRoots: overviewDir ? [overviewDir] : [] });
     this.overview = view;
     if (board.completed || board.done || this.disposed || this.diff) return view;
     // One wake at the next actual deadline, not a polling loop. For active
@@ -245,7 +249,7 @@ export class BoardView {
     } else if ((key === 'o' || (key === 'enter' && this.pane === 'agents')) && target) {
       this.animate(false);
       this.invalidateOverview();
-      this.conversation = new AgentDetail(this.board, target, this.options.ctx);
+      this.conversation = new AgentDetail(this.board, target, this.options.ctx, this.options.grantedTools);
     } else if ((key === 'enter' || key === 'space') && post) {
       this.pane = this.pane === 'message' ? 'posts' : 'message';
       this.zoom = false;
@@ -414,9 +418,11 @@ export class BoardView {
   }
 }
 
-export async function openBoard(ctx: ExtensionContext, board: Board, focus?: 'agents'): Promise<void> {
+export async function openBoard(ctx: ExtensionContext, swarm: Swarm, focus?: 'agents'): Promise<void> {
   if (ctx.mode !== 'tui') return ctx.ui.notify('Swarm panosu için etkileşimli terminal gerekir.', 'error');
-  await ctx.ui.custom<void>((ui, _theme, _keys, done) => new BoardView(board, {
+  await ctx.ui.custom<void>((ui, _theme, _keys, done) => new BoardView(swarm.board, {
+    get overviewDir() { return swarm.overviewDir; },
+    grantedTools: name => swarm.grantedTools(name),
     ctx, focus, rows: () => ui.size().rows, refresh: () => ui.requestRender(), close: done,
     graphics: graphicsSupported(process.env),
   }), { overlay: true, fullscreen: true });

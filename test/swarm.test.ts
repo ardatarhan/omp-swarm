@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
+import { Settings, type ExtensionAPI, type ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { __saveDirsForTests, setAgentDir } from '@oh-my-pi/pi-utils/dirs';
 import { Swarm, canFinish } from '../src/swarm.ts';
 import type { BoardEvent, Member } from '../src/board.ts';
@@ -14,7 +14,7 @@ afterEach(async () => {
 
 // Keep the real board, branch journal, admission policy, workspace and observers.
 // At the paid model boundary control exactly when a public report's author parks.
-async function fixture() {
+async function fixture(settings = Settings.isolated()) {
   const restore = __saveDirsForTests();
   const root = mkdtempSync(join(tmpdir(), 'omp-swarm-coordinator-'));
   const cwd = join(root, 'project');
@@ -32,6 +32,7 @@ async function fixture() {
   const models = [{ provider: 'fixture', id: 'one' }, { provider: 'fixture', id: 'two' }];
   const ctx = {
     cwd, model: models[0], models: { list: () => models }, skills: [], agent: { kind: 'main' },
+    modelRegistry: { mirrorInputs: () => ({ settings }) },
     isProjectTrusted: () => true, hasUI: true, isIdle: () => true,
     ui: { notify: (text: string) => warnings.push(text) },
     sessionManager: { getBranch: () => branch, getSessionFile: () => undefined, getSessionId: () => 'test-session' },
@@ -411,6 +412,57 @@ test('model switch refuses incoming messages before a closed mailbox can swallow
   expect(swarm.direct('ui', 'private-42')).toBe(true);
   swarm.post('coordinator', '@ui resume');
   expect(sent.slice(-2)).toEqual(['ui:private', 'ui:public']);
+});
+
+test('a parent-approval-blocked writer cannot be advertised or provisioned as an integrator', async () => {
+  const { swarm, board, add, park } = await fixture(Settings.isolated({ 'tools.approval': { write: 'prompt' } }));
+  const added = await add('lead');
+  park('lead');
+  expect(added).toMatch(/@lead:.*read-only/);
+  expect(await swarm.manage({ action: 'status' })).toMatch(/@lead:.*read-only/);
+  await expect(swarm.manage({ action: 'add', name: 'dev', workspace: 'copy', integrator: 'lead', brief: 'test' }))
+    .rejects.toThrow(/writable integrator/);
+  expect(board.members.has('dev')).toBe(false);
+});
+
+test('live child grants can further narrow the approval ceiling for status and integration', async () => {
+  const { swarm, add, park } = await fixture();
+  await add('lead');
+  park('lead');
+  spyOn(swarm['pool'], 'grantedTools').mockImplementation(name => name === 'lead' ? ['read', 'read_board'] : undefined);
+  expect(await swarm.manage({ action: 'status' })).toMatch(/@lead:.*read-only/);
+  await expect(swarm.manage({ action: 'add', name: 'dev', workspace: 'copy', integrator: 'lead', brief: 'test' }))
+    .rejects.toThrow(/writable integrator/);
+});
+
+test('coordinator roster tracks main turns and actual worker waits without replaying live work', async () => {
+  const { swarm, board, add, park } = await fixture();
+  const lead = board.members.get('coordinator')!;
+  await add('api');
+  swarm.coordinatorTurn(true);
+  expect(lead.state).toBe('working');
+  expect(swarm.overview().view.now.coordinator).toBe('çalışıyor');
+  const waiting = swarm.waitForWorkers();
+  expect(lead.state).toBe('waiting');
+  expect(swarm.overview().view.now.coordinator).toBe('bekliyor');
+  swarm.post('api', '@coordinator status');
+  await waiting;
+  expect(lead.state).toBe('working');
+  board.update(lead);
+  const restored = new Swarm(swarm.pi, swarm.ctx);
+  expect(restored.board.members.get('coordinator')!.state).toBe('waiting');
+  await restored.dispose();
+  swarm.coordinatorTurn(false);
+  expect(lead.state).toBe('waiting');
+  swarm.coordinatorTurn(true);
+  const pending = swarm.waitForWorkers();
+  swarm.coordinatorTurn(false);
+  park('api');
+  await pending;
+  expect(lead.state).toBe('waiting');
+  swarm.coordinatorTurn(true);
+  await swarm.dispose();
+  expect(lead.state).toBe('waiting');
 });
 
 test('a tools-limited role cannot accept integration even without an explicit readOnly flag', async () => {

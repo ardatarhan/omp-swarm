@@ -81,6 +81,7 @@ function team(step: (request: Request) => Promise<void>) {
     } as unknown as Worker['session'];
     const worker: Host = {
       session, hubId: name, get direct() { return direct; }, permits: tool => opts.tools.includes(tool),
+      grantedTools: () => [...new Set([...opts.tools, ...(opts.customTools ?? []).map(t => t.name)])],
       run: (text, direct) => execute(text, direct),
       followUp: (text, operator) => execute(text, operator, { text, from: operator ? 'user' : 'peer', operator: operator ? true : undefined }),
       async aside(text) {
@@ -258,6 +259,8 @@ test('policy removal of every mutation leaves only guarded inspection and no wri
   await pool.idle(m.name);
   expect(m.state).toBe('waiting');
   expect(error).toMatch(/workspace.*traversal/i);
+  expect(pool.grantedTools(m.name)).toContain('read');
+  expect(pool.grantedTools(m.name)).not.toContain('edit');
   await pool.close();
 });
 
@@ -392,6 +395,70 @@ test('Hub followups hold overlapping writer claims, while unrelated work proceed
   await t.pool.idle('b');
   expect(t.requests.at(-1)?.name).toBe('b');
   expect(JSON.stringify(t.board.history.get('a'))).not.toContain('after close');
+  await t.pool.close();
+});
+
+test('an explicit model switch resumes only unsubmitted mail in FIFO order after quota pause', async () => {
+  const t = team(async r => {
+    if (r.model === 'one') {
+      swarm.post('coordinator', '@ui public-next');
+      swarm.direct('ui', 'private-next');
+      swarm.post('coordinator', '@ui public-last');
+      await Promise.resolve();
+      r.emit(reply('quota exceeded', true));
+      throw new Error('quota exceeded');
+    }
+    r.emit(reply(r.direct ? 'private-response' : 'ack'));
+  });
+  const pi = { ...t.swarm.pi, appendEntry() {} } as unknown as Swarm['pi'];
+  const ctx = { ...t.swarm.ctx, isProjectTrusted: () => false, setInterval, clearTimer: clearInterval,
+    modelRegistry: { mirrorInputs: () => ({ settings: Settings.isolated() }) },
+    sessionManager: { getBranch: () => [], getSessionId: () => 'pool', getSessionFile: () => undefined },
+  } as unknown as Swarm['ctx'];
+  const swarm = new Swarm(pi, ctx);
+  const pool = new WorkerPool(swarm, t.open);
+  Object.assign(swarm, { pool });
+  const { board } = swarm;
+  board.record({ type: 'start', goal: 'work', title: 'work' });
+  board.update(t.add('coordinator'));
+  const m = t.add('ui');
+  board.update(m);
+  try {
+    swarm.post('coordinator', '@ui consumed');
+    await pool.idle(m.name);
+    expect(m.state).toBe('paused');
+    expect(t.requests.length).toBe(1);
+    expect(m.delivered).toEqual([1]);
+    await swarm.manage({ action: 'model', name: 'ui', model: 'p/two' });
+    await pool.idle(m.name);
+    expect(t.requests.map(r => [r.text, r.direct])).toEqual([
+      ['#1 coordinator: @ui consumed', false], ['#2 coordinator: @ui public-next', false],
+      ['private-next', true], ['#3 coordinator: @ui public-last', false],
+    ]);
+    expect(m.state).toBe('waiting');
+    expect(JSON.stringify(t.requests.at(-1)!.messages)).not.toContain('private-');
+    expect(JSON.stringify(board.posts)).not.toContain('private-');
+    expect(board.read(m)).not.toContain('public-next');
+  } finally { await swarm.dispose(); }
+});
+
+test('a private input refused before SDK submission is retained until an explicit selection succeeds', async () => {
+  const t = team(async r => { r.emit(reply('private reply')); });
+  const m = t.add('ui', { model: 'p/unavailable' });
+  t.pool.send(m, { kind: 'private', text: 'private unsent' });
+  await t.pool.idle(m.name);
+  expect(m.state).toBe('paused');
+  expect(t.requests).toEqual([]);
+  expect(t.board.history.get(m.name)).toBeUndefined();
+  await t.pool.close(m.name, true);
+  // A cancelled change after closing the old session cannot consume the transfer.
+  await t.pool.close(m.name, true);
+  m.model = 'p/two';
+  m.state = 'waiting';
+  t.pool.resume(m);
+  await t.pool.idle(m.name);
+  expect(t.requests.map(r => [r.text, r.direct])).toEqual([['private unsent', true]]);
+  expect(t.board.posts).toEqual([]);
   await t.pool.close();
 });
 
@@ -647,5 +714,6 @@ test('observers never inherit workspace tools, paths in the reel, skills or batc
   expect(opts.tools).toEqual([]);
   expect(opts.skills).toEqual([]);
   expect(opts.customTools?.map(tool => tool.name)).not.toContain('batch');
+  expect(t.pool.grantedTools(m.name)).toEqual(['read_board', 'read_overview', 'publish_overview', 'swarm_wait']);
   await t.pool.close();
 });

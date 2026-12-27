@@ -167,10 +167,19 @@ export function limitReached({ models, maxWorkers, profileLimits }: Limits, live
   }
 }
 
-export function describeLimits({ models, maxWorkers }: Limits): string {
+export function describeLimits({ models, maxWorkers, profileLimits }: Limits): string {
   const limits = maxWorkers < 12 ? [`${maxWorkers} in total`] : [];
   for (const [role, { max }] of Object.entries(models)) {
-    if (max) limits.push(`${max} ${role === "default" ? "without a configured role" : role}`);
+    if (!max) continue;
+    const label = role === "default" ? "without a configured role" : role;
+    const ceiling = profileLimits?.[role]?.max;
+    const shared = ceiling && Object.keys(models).filter(name =>
+      name !== role && worker(name) && roleOf(profileLimits!, name) === role);
+    if (shared && shared.length) {
+      limits.push(`${ceiling} shared across ${label} and ${shared.join(", ")}`);
+      if (ceiling === max) continue;
+    }
+    limits.push(`${max} ${label}`);
   }
   return limits.length ? `The user limits live workers: at most ${limits.join(", ")}. Reuse waiting workers for new work.` : "";
 }

@@ -45,6 +45,7 @@ export interface Worker {
   readonly hubId: string | undefined;
   readonly direct: boolean | undefined;
   permits(name: string): boolean;
+  grantedTools(): string[];
   /** Undefined continues the caller's prepared context, without replaying a failed batch via retry(). */
   run(text: string | undefined, direct: boolean): Promise<void>;
   aside(text: string): Promise<void>;
@@ -419,6 +420,11 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
 
   return {
     session, permits, aside,
+    grantedTools() {
+      if (lifetime.signal.aborted || active?.signal.aborted) return [];
+      const enabled = turnNames ?? session.getEnabledToolNames();
+      return currentTools().filter(name => enabled.includes(name));
+    },
     get hubId() { return active?.id ?? hub?.id; },
     get direct() { return direct; },
     run(text, privateTurn) {

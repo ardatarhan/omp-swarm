@@ -4,6 +4,7 @@ import { decodeKey } from '@oh-my-pi/pi-tui/driver/input/keys';
 import { stripControl } from '@oh-my-pi/pi-tui/text/sanitize';
 import { truncate, wrap } from '@oh-my-pi/pi-tui/text/width';
 import type { Board, BoardEvent, Member } from './board.ts';
+import { currentAssignment } from './overview.ts';
 
 // Sanitize before applying our own styles, including when text came from Git.
 export function clean(text: string) {
@@ -123,7 +124,8 @@ export class AgentDetail {
   private anchor?: number;
   private lastRun?: { started: number; end?: number };
 
-  constructor(private board: Board, private name: string, private ctx?: ExtensionContext) {}
+  constructor(private board: Board, private name: string, private ctx?: ExtensionContext,
+    private grants?: (name: string) => readonly string[] | undefined) {}
 
   handleKey(key: string) {
     const step = this.rows[this.line]?.step;
@@ -160,13 +162,15 @@ export class AgentDetail {
     };
     if (main) rows.push({ text: paint('dim', `ID: ${flat(main.getSessionId())}`) });
     rows.push({ text: paint('gold', 'Görev') });
-    paragraph(clean(member?.brief || 'Kayıtlı atama yok.'));
+    paragraph(clean((member && currentAssignment(this.board, member)) || 'Kayıtlı atama yok.'));
     if (member?.paths?.length) paragraph(`Dosyalar: ${flat(member.paths.join(', '))}`);
     if (member?.activity) paragraph(clean(member.activity));
     if (member?.error) paragraph(paint('red', clean(member.error)));
     rows.push({ text: paint('gold', 'Araçlar') });
-    const tools = member?.tools ?? [...new Set(steps.flatMap(step => step.kind === 'tool' ? [step.label] : []))];
-    paragraph((member?.tools ? '' : 'Kullanılan: ') + (flat(tools.join(', ')) || '—'));
+    const granted = this.grants?.(this.name);
+    if (granted) paragraph(`Yetkili: ${flat(granted.join(', ')) || '—'}`);
+    const used = new Set(steps.flatMap(step => step.kind === 'tool' ? [step.label] : []));
+    if (used.size || !granted) paragraph(`Kullanılan: ${flat([...used].join(', ')) || '—'}`);
     rows.push({ text: paint('gold', `Yerel geçmiş · ${steps.length} adım`) });
     if (!steps.length) rows.push({ text: paint('dim', 'Henüz kayıt yok.') });
     for (const [step, item] of steps.entries()) {

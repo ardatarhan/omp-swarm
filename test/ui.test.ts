@@ -301,20 +301,45 @@ test('small cards retain the model version and mention the last public post inde
   expect(roster).toContain('son mesaj #2');
 });
 
+test('agent details show the current public assignment, actual permissions and distinct historical calls', () => {
+  const { board } = fixture();
+  board.plan = undefined;
+  board.post('coordinator', '@ui original assignment', undefined, 'brief');
+  board.post('ui', 'done', 'done');
+  board.post('coordinator', '@ui inspect the new layout');
+  const detail = new AgentDetail(board, 'ui', undefined, () => ['read_board', 'swarm_wait']);
+  const text = plain(detail.render(100, 36).join('\n'));
+  expect(text).toContain('inspect the new layout');
+  expect(text).not.toContain('İş: ui');
+  expect(text).toContain('Yetkili: read_board, swarm_wait');
+  expect(text).toContain('Kullanılan: read, grep');
+  const observer = new AgentDetail(board, 'monitor', undefined, () => ['read_board', 'post_to_board', 'swarm_wait']);
+  expect(plain(observer.render(100, 36).join('\n'))).toContain('Yetkili: read_board, post_to_board, swarm_wait');
+});
+
 test('overview shows only captions and numbers for validated screenshot paths', () => {
   const { board } = fixture();
-  const cwd = mkdtempSync(join(tmpdir(), 'swarm-reel-'));
+  const cwd = mkdtempSync(join(tmpdir(), 'swarm-project-'));
+  const root = mkdtempSync(join(tmpdir(), 'swarm-reel-'));
   try {
-    const path = join(cwd, 'before.png');
-    writeFileSync(path, Buffer.from('89504e470d0a1a0a', 'hex'));
+    const path = join(root, 'before.png');
+    const project = join(cwd, 'project.png');
+    for (const file of [path, project]) writeFileSync(file, Buffer.from('89504e470d0a1a0a', 'hex'));
     board.post('ui', `Screenshot: ${path} | Önce`);
-    const view = new BoardView(board, { ctx: { cwd } as ExtensionContext, graphics: false,
-      rows: () => 36, close() {}, refresh() {} });
-    views.push(view);
-    const overview = plain(view.render(120).join('\n')).split('Ekip')[0];
-    expect(overview).toContain('#4 Önce');
-    expect(overview).not.toContain(path);
+    board.post('ui', `Screenshot: ${project} | Proje`);
+    function overview(overviewDir?: string) {
+      const view = new BoardView(board, { ctx: { cwd } as ExtensionContext, overviewDir, graphics: false,
+        rows: () => 36, close() {}, refresh() {} });
+      views.push(view);
+      return plain(view.render(120).join('\n')).split('Ekip')[0];
+    }
+    const approved = overview(root);
+    expect(approved).toContain('#4 Önce');
+    expect(approved).not.toContain('#5 Proje');
+    expect(approved).not.toContain(path);
+    expect(overview()).not.toContain('Görsel');
   } finally {
+    rmSync(root, { recursive: true, force: true });
     rmSync(cwd, { recursive: true, force: true });
   }
 });

@@ -6,6 +6,7 @@ import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { formatPost, observer, type Board, type BoardEvent, type Member, type Narration, type Post, type Stage } from './board.ts';
 import { canonical } from './claims.ts';
 import { admit, configured, describeLimits, describeRoles, loadConfig, missing, type MemberSettings } from './config.ts';
+import { restrictedTools, workerSettings } from './host.ts';
 import { restore } from './journal.ts';
 import { createMonitor, createNarrator, publishOverview } from './observers.ts';
 import { buildOverview, isTurkish, nextStaleAt, overviewDir, setPlan, writeOverview, type Overview } from './overview.ts';
@@ -43,6 +44,7 @@ export class Swarm {
   private staleAt = Infinity;
   private snapshot?: Overview;
   private exportFailed = false;
+  private coordinating = false;
   private workVersion = 0;
   private goalVersion = 0;
   private mutation?: Promise<string>;
@@ -227,6 +229,22 @@ export class Swarm {
     }
   }
 
+  /** The main session owns this activity. A restored branch never starts a turn. */
+  coordinatorTurn(running: boolean) {
+    this.coordinating = running && this.active && !this.board.completed;
+    this.coordinatorState();
+  }
+
+  private coordinatorState() {
+    const lead = this.board.members.get(coordinator);
+    if (!lead || !this.active) return;
+    const state = this.coordinating && !this.waiters.size ? 'working' : 'waiting';
+    if (lead.state === state) return;
+    lead.state = state;
+    if (state === 'working') lead.started = Date.now();
+    this.board.update(lead);
+  }
+
   /** Conversation can supersede an in-flight result without reopening a completed task. */
   userInput() { this.workVersion++; }
 
@@ -324,6 +342,7 @@ export class Swarm {
     };
     cancel.addEventListener('abort', abort, { once: true });
     this.waiters.add(notify);
+    this.coordinatorState();
     try {
       const idle = Promise.all(busy.map(m => this.pool.idle(m.name)));
       const result = await Promise.race([report.promise, idle]);
@@ -336,19 +355,40 @@ export class Swarm {
       return `${state}\n${this.board.read(lead)}`;
     } finally {
       this.waiters.delete(notify);
+      this.coordinatorState();
       cancel.removeEventListener('abort', abort);
       // A cancelled wait may have been selected but never returned the report.
       if (fallback && this.active && unread(fallback.id)) this.wakeCoordinator(fallback);
     }
   }
 
-  private status() {
+  grantedTools(name: string) {
+    if (!this.active || this.board.members.get(name)?.state === 'killed') return;
+    return name === coordinator ? this.pi.getActiveTools() : this.pool.grantedTools(name);
+  }
+
+  private async writable(m: Member, active: readonly string[]) {
+    if (m.state === 'killed' || m.state === 'paused') return false;
+    const { tools, writer } = workspaceAccess(m, active);
+    if (!writer) return false;
+    const grants = this.pool.grantedTools(m.name);
+    if (grants) return workspaceAccess(m, grants).writer;
+    // Admission, opening and replay can precede creation of a live child. Apply the same
+    // SDK approval ceiling before advertising write access or provisioning a copy.
+    const parent = this.ctx.modelRegistry.mirrorInputs().settings!;
+    const scoped = m.cwd === this.ctx.cwd ? parent : await parent.cloneForCwd(m.cwd);
+    const { toolNames } = restrictedTools({ tools, parentTools: active, readOnly: false },
+      parent, workerSettings(parent, scoped, this.ctx.cwd));
+    return workspaceAccess(m, toolNames).writer;
+  }
+
+  private async status() {
     const parent = this.pi.getActiveTools();
-    const lines = this.board.roster.map(m => {
-      const scope = workspaceAccess(m, parent).writer ? m.paths?.join(', ') || 'shared scope' : 'read-only';
+    const lines = await Promise.all(this.board.roster.map(async m => {
+      const scope = await this.writable(m, parent) ? m.paths?.join(', ') || 'shared scope' : 'read-only';
       const copy = m.integrator ? ` · ${m.cwd}${m.branch ? ` (${m.branch})` : ''} → @${m.integrator}` : '';
       return `@${m.name}: ${m.state} / ${m.stage} · ${m.model} · ${scope}${copy}`;
-    });
+    }));
     if (this.overviewDir) lines.push(`Overview and screenshots: ${this.overviewDir}`);
     return lines.join('\n');
   }
@@ -394,7 +434,7 @@ export class Swarm {
     const next = configured(loadConfig(this.ctx).models, name, this.access(), model);
     const goal = this.goalVersion;
     this.switching = name;
-    try { await this.pool.close(name); }
+    try { await this.pool.close(name, true); }
     finally { this.switching = undefined; }
     this.assertActive();
     signal?.throwIfAborted();
@@ -410,7 +450,7 @@ export class Swarm {
       if (!this.board.completed && this.board.tasks.length) this.watch();
     } else {
       this.hubWork(name);
-      this.pool.send(m, { kind: 'wake', text: 'Model switched. Resume your assignment if unfinished.' });
+      this.pool.resume(m);
     }
     return this.status();
   }
@@ -449,8 +489,9 @@ export class Swarm {
     if (!brief?.trim() || Buffer.byteLength(brief) > 9200) throw new Error('Provide a public brief of 1–9200 bytes.');
     this.board.recipients(brief);
     const batch = admit(config, this.board.roster, [{ name, count, model }], access);
+    const goal = this.goalVersion;
     if (workspace === 'copy') {
-      if (!integrator || !workspaceAccess(this.member(integrator), this.pi.getActiveTools()).writer) {
+      if (!integrator || !await this.writable(this.member(integrator), this.pi.getActiveTools())) {
         throw new Error('Name a live writable integrator for each copy.');
       }
     } else if (integrator) throw new Error('Only a working copy needs an integrator.');
@@ -463,7 +504,6 @@ export class Swarm {
       m.fork = fork;
       return m;
     });
-    const goal = this.goalVersion;
     const scope = workspace === 'copy' ? this.copyScope : undefined;
     const copies: string[] = [];
     const check = () => {
@@ -509,7 +549,7 @@ export class Swarm {
       const { tools } = workspaceAccess(m, parent);
       lines.push(`Brief #${post.id} @${m.name}`, ...warnings, ...missing(m, { tools, skills: access.skills }));
     }
-    return `${lines.join('\n')}\n${this.status()}`;
+    return `${lines.join('\n')}\n${await this.status()}`;
   }
 
   private async finish(summary?: string, signal?: AbortSignal) {
@@ -537,6 +577,7 @@ export class Swarm {
       throw new Error(changed);
     }
     this.board.post(coordinator, summary, 'done', 'final');
+    this.coordinatorTurn(false);
     this.board.record({ type: 'complete' });
     return complete;
   }
@@ -552,6 +593,7 @@ export class Swarm {
   }
 
   private async close(cleanup: boolean) {
+    this.coordinatorTurn(false);
     this.lifetime.abort();
     this.unwatch();
     const scope = this.owner;

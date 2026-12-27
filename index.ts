@@ -135,7 +135,7 @@ export default function activate(pi: ExtensionAPI) {
       switch (request.action) {
         case 'board': case 'agents':
           if (!swarm.board.goal) return ctx.ui.notify('Kayıtlı ekip yok. /swarm <görev>', 'info');
-          return openBoard(ctx, swarm.board, request.action === 'agents' ? 'agents' : undefined);
+          return openBoard(ctx, swarm, request.action === 'agents' ? 'agents' : undefined);
         case 'web stop':
           await dashboard?.close();
           return ctx.ui.notify('Web paneli kapalı.', 'info');
@@ -195,11 +195,14 @@ export default function activate(pi: ExtensionAPI) {
       return;
     }
     if (event.images?.length) ctx.ui.notify('Özel mesajda yalnızca metin gönderilebilir.', 'warning');
-    else if (current.direct(to.name, to.text)) ctx.ui.notify(`@${to.name} ajanına özel iletildi.`, 'info');
+    else if (current.direct(to.name, to.text)) ctx.ui.notify(`@${to.name} için özel ileti sıraya alındı.`, 'info');
     else ctx.ui.notify(`@${to.name} bu mesajı alamıyor.`, 'warning');
     return { handled: true };
   });
 
+  pi.on('agent_start', (_event, ctx) => {
+    if (ctx.agent.kind === 'main') current?.coordinatorTurn(true);
+  });
   pi.on('before_agent_start', async (event, ctx) => {
     if (ctx.agent.kind !== 'main' || !current?.active || current.board.completed || compatible(ctx)) return;
     const owner = current;
@@ -217,6 +220,7 @@ export default function activate(pi: ExtensionAPI) {
   });
   pi.on('agent_end', async (_event, ctx) => {
     if (ctx.agent.kind !== 'main' || !current?.active) return;
+    current.coordinatorTurn(false);
     if (current.board.completed && owned.length) await setTools(false);
   });
 }

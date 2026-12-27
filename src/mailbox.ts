@@ -24,6 +24,7 @@ export class Mailbox {
   private failure?: Failure;
   private sending?: Promise<void>;
   private inline = false;
+  private suspended = false;
   private closed = false;
 
   constructor(
@@ -57,6 +58,19 @@ export class Mailbox {
     this.inline = false;
   }
 
+  /** A paused worker can settle without acknowledging the remaining FIFO. */
+  suspend(unsubmitted?: Mail) {
+    this.park();
+    this.suspended = true;
+    if (unsubmitted) this.queue.unshift(unsubmitted);
+  }
+
+  /** Move only unsubmitted mail to a replacement after this mailbox is idle. */
+  takePending(): Mail[] {
+    if (this.busy) throw new Error('Cannot transfer a running mailbox');
+    return this.queue.splice(0);
+  }
+
   async idle(): Promise<void> {
     // All joiners get the same outcome, even if one clears the retained failure first.
     const failure = await (this.batch?.promise ?? this.failure);
@@ -76,7 +90,7 @@ export class Mailbox {
   }
 
   private async drain(): Promise<void> {
-    while (this.queue.length) {
+    while (!this.suspended && this.queue.length) {
       const mail = this.queue.shift()!;
       this.inline = mail.kind === 'public' && !this.queue.length;
       await this.deliver(mail, false);

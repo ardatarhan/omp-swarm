@@ -38,6 +38,7 @@ function instructions(m: Member, readOnly: boolean) {
 
 export class WorkerPool {
   private readonly jobs = new Map<string, Job>();
+  private readonly pending = new Map<string, Mail[]>();
   private readonly claims = new Claims();
   private readonly limits = new Limits();
 
@@ -57,13 +58,32 @@ export class WorkerPool {
 
   async idle(name: string): Promise<void> { await this.jobs.get(name)?.idle(); }
 
-  async close(name?: string): Promise<void> {
+  grantedTools(name: string) { return this.jobs.get(name)?.grantedTools(); }
+
+  resume(m: Member) {
+    const pending = this.pending.get(m.name);
+    if (!pending) {
+      this.send(m, { kind: 'wake', text: 'Model switched. Resume your assignment if unfinished.' });
+      return;
+    }
+    this.pending.delete(m.name);
+    for (const mail of pending) this.send(m, mail);
+  }
+
+  async close(name?: string, switching = false): Promise<void> {
     if (name === undefined) {
+      this.pending.clear();
       await Promise.all(Array.from(this.jobs.keys(), key => this.close(key)));
       return;
     }
+    if (!switching) this.pending.delete(name);
     const job = this.jobs.get(name);
     if (!job) return;
+    if (switching) {
+      // Keep the transfer local until a successful explicit change, even if that change is cancelled.
+      const pending = job.takePending();
+      if (pending.length) this.pending.set(name, pending);
+    }
     await job.close();
     if (this.jobs.get(name) === job) this.jobs.delete(name);
   }
@@ -81,6 +101,7 @@ class Job {
   private aside?: { post: Post; staged?: UserMessage; accept(): void; retry(): void };
   private privateReader?: { board: Board; member: Member };
   private mail?: Mail;
+  private submitted = false;
   private parked = false;
   private last?: AssistantMessage;
   private readonly budget = new OverflowBudget();
@@ -105,7 +126,10 @@ class Job {
     }, {
       seen: post => this.seen(post),
       delivered: post => { if (this.live) swarm.board.delivered(m, [post.id]); },
-      onError: (error, mail) => this.pause(error, mail.kind === 'private'),
+      onError: (error, mail) => {
+        if (this.live && !observer(m.name)) this.box.suspend(this.submitted ? undefined : mail);
+        this.pause(error, mail.kind === 'private');
+      },
     });
   }
 
@@ -132,6 +156,10 @@ class Job {
   }
 
   get busy() { return this.box.busy || !!this.hub; }
+
+  takePending() { return this.box.takePending(); }
+
+  grantedTools() { return this.worker?.grantedTools(); }
 
   private working() {
     if (this.m.state === 'working') return;
@@ -296,7 +324,10 @@ class Job {
     } else if (message.role !== 'user' && message.role !== 'toolResult') return;
     if (anchorOf(message)) this.reminder.reset();
     const { board } = this.swarm;
-    if (message.role === 'user' && this.mail?.kind === 'public') board.delivered(this.m, [this.mail.post.id]);
+    if (message.role === 'user' && this.mail) {
+      this.submitted = true;
+      if (this.mail.kind === 'public') board.delivered(this.m, [this.mail.post.id]);
+    }
     const local = direct ? { ...message, swarmPrivate: true } : message;
     board.record({ type: 'history', name: this.m.name, messages: [local] });
   }
@@ -437,6 +468,7 @@ class Job {
   }
 
   private async run(mail: Mail) {
+    this.submitted = false;
     while (this.hub) await this.hub.promise;
     if (!this.live || this.m.state === 'paused') throw new Error('Inactive worker');
     if (mail.kind === 'public' && this.seen(mail.post)) return;

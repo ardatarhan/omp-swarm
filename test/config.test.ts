@@ -109,6 +109,8 @@ test("a more specific project role cannot split a profile quota into multiple po
   expect(limitReached(config, ["ui"], ["ui-mobile", "ui-web"])).toMatch(/Maximum 2 live ui workers.*@ui/);
   expect(limitReached(config, ["ui-mobile-a", "ui-web"], ["ui-mobile-b"])).toMatch(/Maximum 2 live ui/);
   const other = mergeConfig({ models: { default: { max: 1 } } }, { models: { docs: {} } });
+  expect(describeLimits(config)).toMatch(/2.*shared.*ui.*ui-mobile.*ui-web/);
+  expect(describeLimits(other)).toMatch(/1.*shared.*without a configured role.*docs/);
   expect(limitReached(other, ["api"], ["docs"])).toMatch(/Maximum 1 live default/);
 });
 

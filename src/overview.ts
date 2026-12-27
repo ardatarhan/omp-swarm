@@ -123,6 +123,16 @@ export function overviewWorkers(board: Board) {
   return currentProgress(board).workers;
 }
 
+function assignedText(progress?: Progress) {
+  return progress?.assignment?.body.replace(/^@[\w-]+\s+/, "");
+}
+
+/** Local details retain the complete assignment rather than the short dashboard title. */
+export function currentAssignment(board: Board, member: Member) {
+  if (member.name === "coordinator" || observer(member.name)) return member.brief;
+  return assignedText(currentProgress(board).facts.get(member.name)) ?? (board.taskAfter ? undefined : member.brief);
+}
+
 /** Validate against the current task, not every teammate retained in the roster. */
 export function setPlan(board: Board, plan: SwarmPlan | undefined): string {
   const label = (text: string, limit: number) => typeof text === "string" && text.trim() && [...text].length <= limit;
@@ -150,8 +160,7 @@ function projectPlan(board: Board, { workers, facts }: ReturnType<typeof current
     line: excerpt(input?.goal.line || board.goal, 140),
   };
   const tasks = Object.fromEntries(workers.map(({ name, brief }) => {
-    const assignment = facts.get(name)?.assignment;
-    const fallback = assignment?.body.replace(/^@[\w-]+\s+/, "") ?? (board.taskAfter ? name : brief);
+    const fallback = assignedText(facts.get(name)) ?? (board.taskAfter ? name : brief);
     const title = input && Object.hasOwn(input.tasks, name) ? input.tasks[name] : fallback;
     return [name, excerpt(title, 80) || name];
   }));
@@ -280,7 +289,7 @@ export function buildOverview(board: Board, options: Options = {}): Overview {
   const phase = board.completed ? (turkish ? "Tamamlandı" : "Completed") : board.done ? (turkish ? "Durduruldu" : "Stopped") : "";
   const summary = phase ? `${phase} · ${summarize(workstreams, turkish)}` : narration || summarize(workstreams, turkish);
   const current = Object.fromEntries(board.roster.map(m => [m.name, turkish ? tr[m.state] : m.state === "killed" ? "Retired" : m.state]));
-  current.coordinator = phase || (turkish ? "Koordine ediyor" : "Coordinating");
+  if (phase) current.coordinator = phase;
   for (const w of workstreams) current[w.owners[0]] = w.stale ? (turkish ? tr.stale : "Stale") : turkish ? tr[w.state] : w.state;
   const view: OverviewView = {
     version: 1, as_of_seq: seq, updated_at: new Date(now).toISOString(), completed: board.completed,

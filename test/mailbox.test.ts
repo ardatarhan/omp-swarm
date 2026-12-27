@@ -162,6 +162,21 @@ test('observer wakes are distinct turns and do not carry a board receipt', async
   expect(events).toEqual(['wake', 'public', 'accepted 2']);
 });
 
+test('closing a suspended mailbox discards queued private input and unresolved public mentions', async () => {
+  const seen: number[] = [];
+  const box = new Mailbox(async () => { throw new Error('quota'); }, undefined, {
+    onError() { box.suspend(); },
+    delivered: p => { seen.push(p.id); },
+  });
+  box.push(assignment);
+  box.push({ kind: 'private', text: 'private-42' });
+  box.push({ kind: 'public', post: post(2) });
+  await box.idle();
+  await box.close();
+  expect(box.takePending()).toEqual([]);
+  expect(seen).toEqual([]);
+});
+
 test('a failed turn is reported locally, not acknowledged or retried until explicitly requeued', async () => {
   const events: string[] = [];
   const box = new Mailbox(async mail => {
