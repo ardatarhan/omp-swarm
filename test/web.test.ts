@@ -130,7 +130,10 @@ test('initial and live snapshots omit private state, commands, old posts and pat
   const { board, url, update } = await setup();
   board.post('qa', '@dev old task', 'done');
   board.record({ type: 'dispatch', state: 'pending', goal: 'Kontrol /workspace/local-marker' });
-  board.post('coordinator', '@dev düzeni kontrol et /workspace/assignment-marker', undefined, 'brief');
+  board.post('coordinator', [
+    '@dev 2/3 düzeni kontrol et ./private/relative-marker',
+    '../private/parent-marker', '-I/Users/alice/include-marker', '/workspace/assignment-marker',
+  ].join('\n'), undefined, 'brief');
   board.post('dev', '@coordinator Paused: legacy-marker', 'failed');
   board.post('dev', '@qa bak `C:\\win-marker\\folder`\n$ command-marker\nScreenshot: /private/image-marker.png | caption-marker');
   update();
@@ -143,6 +146,7 @@ test('initial and live snapshots omit private state, commands, old posts and pat
     expect(data.members).toContainEqual(expect.objectContaining({ name, observer: true }));
   }
   expect(data.posts[0].brief).toBe(true);
+  expect(data.posts[0].body).toContain('2/3 düzeni kontrol et');
   expect(data.posts[1]).not.toHaveProperty('brief');
   expect(data.meta).toEqual({ totalPosts: 3, shownPosts: 3, stopped: false, completed: false });
   expect(data.edges).toEqual([
@@ -152,14 +156,16 @@ test('initial and live snapshots omit private state, commands, old posts and pat
   ]);
   update(); // Timestamp-only refresh must not enqueue another event.
   await delay(100);
-  board.post('qa', ['@dev yeni bilgi', '```text\nfence-marker\n```', 'file:///Users/url-marker',
+  board.post('qa', ['@dev yeni bilgi 12/24', './private/live-relative-marker', '../private/live-parent-marker',
+    '-I/Users/alice/live-include-marker', '..\\folder\\live-win-marker', '-L/Users/alice/live-link-marker',
+    '```text\nfence-marker\n```', 'file:///Users/url-marker',
     'https://localhost:9999/open?file=%2Fhome%2Fencoded-marker', 'Dosya: "/my folder/spaced-marker"',
     'Kaynak=/private/posix-marker', 'X:\\Temp\\drive-marker', '\\\\server\\unc-marker', '~/home-marker',
     'Çalışma alanı /Users/Full Name/space-marker', 'Belge: file:///Users/Full Name/file-marker',
     'İzinler: %2FUsers%2Fencoded-marker', 'Konum: C:\\Program Files\\folder-marker'].join('\n'), 'review');
   update();
   const live = await next();
-  expect(live.posts.at(-1).body).toContain('yeni bilgi');
+  expect(live.posts.at(-1).body).toContain('yeni bilgi 12/24');
   expect(JSON.stringify(live)).not.toMatch(/-marker|old task|Screenshot:|file:|localhost/);
   board.post('coordinator', 'Denetim bitti', 'done', 'final');
   board.record({ type: 'complete' });
@@ -173,6 +179,24 @@ test('initial and live snapshots omit private state, commands, old posts and pat
   board.record({ type: 'finish' });
   update();
   expect((await next()).meta.stopped).toBe(true);
+});
+
+test('a fractional narration stays visible only for the current post sequence', async () => {
+  const { board, url, update } = await setup();
+  board.post('qa', '@dev Denetim başladı');
+  board.record({ type: 'narration', narration: {
+    as_of_seq: 1, running_summary: '2/3 görev tamamlandı, API yanıtı bekleniyor.',
+  } });
+  update();
+  const next = await subscribe(url);
+  const fresh = await next();
+  expect(fresh.view.narrated).toBe(true);
+  expect(fresh.view.running_summary).toBe('2/3 görev tamamlandı, API yanıtı bekleniyor.');
+  board.post('dev', '@qa Yanıt geldi');
+  update();
+  const stale = await next();
+  expect(stale.view.narrated).toBe(false);
+  expect(stale.view.running_summary).not.toContain('API yanıtı bekleniyor');
 });
 
 test('coalesced SSE counts only links in the last 80 posts and closes all readers', async () => {

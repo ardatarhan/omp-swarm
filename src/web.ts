@@ -33,10 +33,10 @@ function publicText(text: string): string {
     .replace(/@coordinator\s+Paused:[\s\S]*/i, '@coordinator Paused')
     .replace(/Screenshot:[^\n]*/gi, '[Görüntü]')
     .replace(/^ *(?:\$ |(?:bash|sh|cmd|powershell) ).*/gim, '[…]')
-    .replace(/([`"'])(?:[a-z][\w+.-]*:\/\/|file:|[a-z]:[\\/]|\\\\|~?\/)[^\n]*?\1/gi, '[…]')
+    .replace(/([`"'])(?:[a-z][\w+.-]*:\/\/|file:|[a-z]:[\\/]|\\\\|\.{1,2}[\\/]|~?\/)[^\n]*?\1/gi, '[…]')
     // Unquoted file names may contain spaces; a word boundary isn't a safe end.
     .replace(/\b(?:[a-z][\w+.-]*:\/\/|file:|[a-z][\w+.-]*%3a%2f)[^\n]*/gi, '[…]')
-    .replace(/(?<![\w./])(?:[a-z]:[\\/]|\\\\|~?\/|%2f|%5c)(?=\S)[^\n]*/gi, '[…]');
+    .replace(/(?<![\w./])(?:-[a-z]+)?(?:[a-z]:[\\/]|\\\\|\.{1,2}[\\/]|~?\/|%2f|%5c)(?=\S)[^\n]*/gi, '[…]');
 }
 
 export function publicPosts(board: Board): PublicPost[] {
@@ -84,6 +84,8 @@ function snapshot(source: Source, frameUrl: (path: string, seq: number) => strin
   const projection = {
     version: view.version, as_of_seq: view.as_of_seq, updated_at: view.updated_at, completed: view.completed,
     goal: copy(view.goal), headline: publicText(view.headline), running_summary: publicText(view.running_summary),
+    narrated: !board.done && !board.completed && view.as_of_seq > board.taskAfter &&
+      view.as_of_seq === board.posts.at(-1)?.id && board.narration?.as_of_seq === view.as_of_seq,
     threads: view.threads.map(({ id, title, goal, now, workstreams, attention }) => ({
       id: publicText(id), title: publicText(title), goal: publicText(goal), now: publicText(now),
       workstreams: workstreams.map(publicText), attention: attention.map(publicText),

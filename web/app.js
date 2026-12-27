@@ -45,13 +45,13 @@ function showTab(id) {
   }
 }
 
-function renderMission({ goal, running_summary, workstreams, threads, attention }) {
+function renderMission({ goal, running_summary, narrated, workstreams, threads, attention }) {
   $('title').textContent = goal.title || 'Swarm';
   $('goal').textContent = goal.line;
   $('goal').hidden = !goal.line || goal.title === goal.line;
   $('progress').textContent = `${workstreams.filter(w => w.state === 'done').length}/${workstreams.length}`;
   $('summary').textContent = running_summary;
-  $('summary').hidden = !running_summary || /^\d+\/\d+ /.test(running_summary);
+  $('summary').hidden = !narrated;
   $('topics').replaceChildren(...workstreams.map(task => {
     const owner = task.owners[0];
     const button = memberButton(owner, `topic ${task.state}`);
@@ -70,17 +70,19 @@ function renderMission({ goal, running_summary, workstreams, threads, attention 
     const label = item.kind === 'review' ? 'İnceleme' : item.kind === 'failure' ? 'Hata' : item.severity === 'high' ? 'Engel' : 'Güncelleme yok';
     const row = el('div', 'alert');
     row.append(el('b', null, label), el('span', null, `@${owner} · ${item.why}`));
-    if (seq && current.posts.some(p => p.id === seq)) {
-      const jump = el('button', null, `#${seq} · Mesaja git ↗`);
+    const visible = seq && current.posts.some(p => p.id === seq);
+    if (visible || owner) {
+      const jump = el('button', null, visible ? `#${seq} · Mesaja git ↗` : 'Akışı aç ↗');
       jump.onclick = () => {
-        $('filter').value = '';
-        $('search').value = `#${seq}`;
+        $('filter').value = visible ? '' : owner;
+        $('search').value = visible ? `#${seq}` : '';
         showTab('feed');
         renderFeed();
+        $('posts').scrollTop = 0;
         $('posts').focus();
       };
       row.append(jump);
-    } else if (owner) row.append(memberButton(owner, null, 'Akışı aç ↗'));
+    }
     return row;
   }));
 }
@@ -104,14 +106,17 @@ function renderTeam(members) {
   }));
 }
 
+function badgeLabel(post) {
+  return post.final ? 'Sonuç' : post.brief ? 'Atama' : states[post.stage] || '';
+}
+
 function postNode(post) {
   const item = el('article', 'item');
   const text = el('div', 'text');
   const head = el('header');
   head.append(memberButton(post.author, `name ${colors.get(post.author)}`, post.author), el('span', 'seq', `#${post.id}`));
-  if (post.stage || post.brief || post.final) {
-    head.append(el('span', `stage ${post.stage || ''}`, post.final ? 'Sonuç' : post.brief ? 'Atama' : states[post.stage]));
-  }
+  const label = badgeLabel(post);
+  if (label) head.append(el('span', `stage ${post.stage || ''}`, label));
   const time = el('time', null, clock.format(post.time));
   time.dateTime = new Date(post.time).toISOString();
   head.append(time);
@@ -149,7 +154,7 @@ function renderFeed() {
     if (member && member !== post.author && !post.to.includes(member)) return false;
     if (!query) return true;
     if (/^#\d+$/.test(query)) return `#${post.id}` === query;
-    return `@${post.author} ${post.body} ${states[post.stage] || ''}`.toLocaleLowerCase('tr').includes(query);
+    return `@${post.author} ${post.body} ${badgeLabel(post)}`.toLocaleLowerCase('tr').includes(query);
   });
   $('count-feed').textContent = current.meta.totalPosts > posts.length ? `${posts.length}/${current.meta.totalPosts}` : posts.length;
   $('posts').replaceChildren(...posts.reverse().map(postNode));
@@ -291,7 +296,7 @@ $('dashboard').onclick = event => {
   showTab('feed');
   renderFeed();
   $('posts').scrollTop = 0;
-  if (button.closest('#topics, #alerts, .chart')) $('activity').scrollIntoView({ block: 'nearest' });
+  if (button.closest('#topics, .chart')) $('activity').scrollIntoView({ block: 'nearest' });
 };
 $('prev').onclick = () => showFrame(frames.findIndex(f => f.url === selectedImage) - 1);
 $('next').onclick = () => showFrame(frames.findIndex(f => f.url === selectedImage) + 1);
