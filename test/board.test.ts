@@ -30,8 +30,17 @@ test("only matching backtick runs close a code span before a real notification",
   const { post } = board.post("coordinator", "Example ``@all`` but notify @ui");
   expect(post.to).toEqual(["ui"]);
   expect(mentions("``@one ` @two ``` @three`` @real")).toEqual(["real"]);
-  expect(mentions("````\n```\n@hidden\n```\n```` @visible")).toEqual(["visible"]);
+  expect(mentions("example ```` ``` @hidden ``` ```` @visible")).toEqual(["visible"]);
   expect(mentions("`` unmatched @visible `")).toEqual(["visible"]);
+});
+
+test("Markdown block fences accept longer closers and protect incomplete code through EOF", () => {
+  expect(mentions("```ts\n@all\n````\n@ui")).toEqual(["ui"]);
+  expect(mentions("  ~~~~ text\r\n@all\r\n~~~\r\n@old\r\n ~~~~~  \r\n@api")).toEqual(["api"]);
+  expect(mentions("@ui\n````\n@all\n```\n@hidden")).toEqual(["ui"]);
+  expect(mentions("~~~\n@all\n```\n@hidden")).toEqual([]);
+  expect(mentions("```sh\n```` not a closing fence\n@all\n```\n@real")).toEqual(["real"]);
+  expect(mentions("```a```\n@real")).toEqual(["real"]);
 });
 
 test("overlapping direct, group and broadcast calls exclude the author and retired workers", () => {

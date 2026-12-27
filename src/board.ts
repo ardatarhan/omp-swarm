@@ -65,11 +65,30 @@ export function observer(name: string) {
 }
 
 export function mentions(body: string): string[] {
-  const plain = body.replace(/^[ \t]*>.*$/gm, "")
-    // Code spans close only on a complete backtick run of the same length.
-    .replace(/(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|~~~[\s\S]*?~~~|"[^"\n]*"|(?<!\w)'[^'\n]*'(?!\w)|“[^”\n]*”|‘[^’\n]*’/g, "");
   const names = new Set<string>();
-  for (const match of plain.matchAll(/(?<![\p{L}\p{N}_./+!-])@([a-z][\w-]*)/giu)) names.add(match[1].toLowerCase());
+  const collect = (text: string) => {
+    // Inline code closes only on a complete backtick run of the same length.
+    const plain = text.replace(/^[ \t]*>.*$/gm, "")
+      .replace(/(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|"[^"\n]*"|(?<!\w)'[^'\n]*'(?!\w)|“[^”\n]*”|‘[^’\n]*’/g, "");
+    for (const match of plain.matchAll(/(?<![\p{L}\p{N}_./+!-])@([a-z][\w-]*)/giu)) names.add(match[1].toLowerCase());
+  };
+
+  // A block fence can close with a longer run, or extend to the end of the post.
+  let fence = "";
+  let start = 0;
+  for (const match of body.matchAll(/^ {0,3}(`{3,}|~{3,})([^\r\n]*)/gm)) {
+    const [, run, rest] = match;
+    if (fence) {
+      if (!run.startsWith(fence) || !/^[ \t]*$/.test(rest)) continue;
+      fence = "";
+      start = match.index + match[0].length;
+    } else {
+      if (run[0] === "`" && rest.includes("`")) continue;
+      collect(body.slice(start, match.index));
+      fence = run;
+    }
+  }
+  if (!fence) collect(body.slice(start));
   return [...names];
 }
 
