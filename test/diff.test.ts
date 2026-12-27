@@ -90,7 +90,64 @@ test('a replaced untracked directory cannot redirect a local diff outside the re
   await writeFile(join(outside, 'file'), 'outside');
   await rm(join(cwd, 'work'), { recursive: true });
   await symlink(outside, join(cwd, 'work'));
-  await expect(fileDiff(root, files[0])).rejects.toThrow(/depo dışında/);
+  // The path disappeared from Git's refreshed list, so no patch is read.
+  expect(await fileDiff(root, files[0])).toEqual([]);
+});
+
+test('opening a listed file follows unstaged, staged and mixed changes made after listing', async () => {
+  const { cwd, git, write } = await repo();
+  await write('file', 'base\n');
+  git('add', '.');
+  git('commit', '-qm', 'base');
+  await write('file', 'staged\n');
+  const listed = (await listChanges(cwd)).files[0];
+  git('add', 'file');
+  const staged = await fileDiff(cwd, listed);
+  expect(staged.map(section => section.label)).toEqual(['Staged']);
+  expect(staged[0].patch).toContain('+staged');
+  const listedAgain = (await listChanges(cwd)).files[0];
+  await write('file', 'unstaged\n');
+  const mixed = await fileDiff(cwd, listedAgain);
+  expect(mixed.map(section => section.label)).toEqual(['Staged', 'Unstaged']);
+  expect(mixed[1].patch).toContain('-staged\n+unstaged');
+  await write('new', 'added later\n');
+  const fresh = (await listChanges(cwd)).files.find(file => file.path === 'new')!;
+  git('add', 'new');
+  expect((await fileDiff(cwd, fresh))[0].label).toBe('Staged');
+});
+
+test('literal pathspec does not include children after a staged file-to-directory transition', async () => {
+  const { cwd, git, write } = await repo();
+  const parent = ':(glob)*[a]';
+  await write(parent, 'old file\n');
+  git('add', '.');
+  git('commit', '-qm', 'base');
+  await rm(join(cwd, parent));
+  await mkdir(join(cwd, parent));
+  await write(`${parent}/new`, 'nested content\n');
+  git('add', '-A');
+  const { files } = await listChanges(cwd);
+  const [removed] = await fileDiff(cwd, files.find(file => file.path === parent)!);
+  expect(removed.patch).toContain('-old file');
+  expect(removed.patch).not.toContain('nested content');
+  const [added] = await fileDiff(cwd, files.find(file => file.path === `${parent}/new`)!);
+  expect(added.patch).toContain('+nested content');
+});
+
+test('symlink conversion starts a fresh hunk instead of counting diff headers as source', async () => {
+  const { cwd, git, write } = await repo();
+  await write('item', 'plain text\n');
+  git('add', '.');
+  git('commit', '-qm', 'base');
+  await rm(join(cwd, 'item'));
+  await symlink('target', join(cwd, 'item'));
+  git('add', 'item');
+  const { files } = await listChanges(cwd);
+  const [section] = await fileDiff(cwd, files[0]);
+  const rows = parsePatch(section.patch).flatMap(part => 'rows' in part ? part.rows.filter(row => 'mark' in row) : []);
+  expect(rows).toEqual([
+    { mark: '-', number: 1, text: 'plain text' }, { mark: '+', number: 1, text: 'target' },
+  ]);
 });
 
 test('unborn Git branch works and the user sees a useful message outside Git', async () => {

@@ -22,7 +22,7 @@ function display(text: string) {
 async function git(cwd: string, args: string[], maxBuffer = 4 * 1024 * 1024) {
   try {
     const { stdout } = await run('git', [
-      '--literal-pathspecs', '-c', 'core.fsmonitor=false', '-c', 'core.quotePath=false', ...args,
+      '--no-literal-pathspecs', '-c', 'core.fsmonitor=false', '-c', 'core.quotePath=false', ...args,
     ], { cwd, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C' }, timeout: 5000, maxBuffer, encoding: 'buffer' });
     return stdout;
   } catch (error) {
@@ -39,13 +39,17 @@ async function git(cwd: string, args: string[], maxBuffer = 4 * 1024 * 1024) {
 export async function listChanges(cwd: string): Promise<Changes> {
   const decoder = new TextDecoder('utf-8', { fatal: true });
   const root = decoder.decode(await git(cwd, ['rev-parse', '--show-toplevel'])).replace(/\n$/, '');
+  return { root, files: await changesAt(root, []) };
+}
+
+async function changesAt(root: string, paths: string[]) {
   // No rename detection: exactly one literal path per NUL-delimited record.
-  const status = await git(root, ['status', '--porcelain=v1', '-z', '--no-renames', '--ignore-submodules=dirty', '-uall']);
+  const status = await git(root, ['status', '--porcelain=v1', '-z', '--no-renames', '--ignore-submodules=dirty', '-uall', '--', ...paths]);
   const files: Change[] = [];
-  for (const entry of decoder.decode(status).split('\0')) {
+  for (const entry of new TextDecoder('utf-8', { fatal: true }).decode(status).split('\0')) {
     if (entry) files.push({ status: entry.slice(0, 2), path: entry.slice(3) });
   }
-  return { root, files };
+  return files;
 }
 
 // No temporary index, no /dev/null assumption and no dereferencing new links.
@@ -81,12 +85,19 @@ async function untracked(root: string, path: string) {
 }
 
 export async function fileDiff(root: string, file: Change): Promise<Section[]> {
-  if (file.status === '??') return [{ label: 'Untracked', patch: await untracked(root, file.path) }];
+  // A literal Git pathspec still matches an entire subtree. Exclude that
+  // subtree so a file replaced by a directory keeps its own deletion patch.
+  const paths = [`:(literal)${file.path}`, `:(exclude,literal)${file.path}/`];
+  const matches = (await changesAt(root, paths)).filter(entry => entry.path === file.path);
+  // `git rm --cached` can leave two entries at the same path (D and ??).
+  const current = matches.find(entry => entry.status === file.status) ?? matches[0];
+  if (!current) return [];
+  if (current.status === '??') return [{ label: 'Untracked', patch: await untracked(root, file.path) }];
   const sections: Section[] = [];
   const flags = ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames', '--ignore-submodules=dirty', '--submodule=short'];
   for (const [i, label] of (['Staged', 'Unstaged'] as const).entries()) {
-    if (file.status[i] === ' ') continue;
-    const args = [...flags, ...(i ? [] : ['--cached']), '--', file.path];
+    if (current.status[i] === ' ') continue;
+    const args = [...flags, ...(i ? [] : ['--cached']), '--', ...paths];
     const patch = (await git(root, args, patchLimit)).toString().replace(/\n$/, '');
     if (patch) sections.push({ label, patch });
   }
@@ -102,6 +113,11 @@ export function parsePatch(patch: string) {
   let hunk: Hunk | undefined;
   let oldLine = 0, newLine = 1;
   for (const line of patch.split('\n')) {
+    if (line.startsWith('diff --git ')) {
+      hunk = undefined;
+      newLine = 1;
+      continue;
+    }
     const header = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
     if (header) {
       oldLine = Number(header[1]);
@@ -118,7 +134,7 @@ export function parsePatch(patch: string) {
       if (mark === ' ') oldLine++;
       hunk.rows.push({ mark, number, text: clean(line.slice(1)) });
     } else if (hunk && line) hunk.rows.push({ text: clean(line) });
-    else if (line && !/^(diff --git |index |--- |\+\+\+ )/.test(line)) parts.push({ text: clean(line) });
+    else if (line && !/^(index |--- |\+\+\+ )/.test(line)) parts.push({ text: clean(line) });
   }
   return parts;
 }

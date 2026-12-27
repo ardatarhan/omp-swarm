@@ -34,7 +34,7 @@ export function widget(board: Board, width: number): string {
   return truncate(`${paint('gold', '♛ Swarm')}${summary} · ${phase} · ${board.posts.length} mesaj · /swarm board · ${flat(board.title)}`, width, '…');
 }
 
-function overviewRows(board: Board, view: OverviewView, width: number, budget: number) {
+function overviewRows(board: Board, view: OverviewView, width: number, budget: number, selected?: string) {
   const { workstreams, threads, goal, attention } = view;
   if (!workstreams.length || budget < 2) return [];
   const rows = [paint('accent', 'Genel bakış') + ` · ${progress(workstreams)}`];
@@ -46,7 +46,13 @@ function overviewRows(board: Board, view: OverviewView, width: number, budget: n
   const largest = Math.max(1, ...groups.map(group => group.items.length));
   const scoreWidth = String(largest).length * 2 + 1;
   const titleWidth = Math.min(30, Math.max(9, width - largest - scoreWidth - 29));
-  for (const { title, items } of groups.slice(0, Math.min(6, budget - rows.length))) {
+  // Plans cap their own thread count. Without a plan each worker gets a row;
+  // when space is tight Tab and roster navigation reveal the hidden rows.
+  const page = budget - rows.length;
+  const index = selected ? groups.findIndex(group => group.items.some(item => item.owners.includes(selected))) : 0;
+  const start = windowStart(index, groups.length, page);
+  if (groups.length > page) rows[0] += paint('dim', ` · ${start + 1}–${start + page}/${groups.length}`);
+  for (const { title, items } of groups.slice(start, start + page)) {
     const lead = items[0];
     const [, color, label] = stage(lead);
     const icon = lead.state === 'done' ? '✓' : lead.state === 'blocked' || lead.state === 'failed' ? '!' : '●';
@@ -55,7 +61,7 @@ function overviewRows(board: Board, view: OverviewView, width: number, budget: n
     const prefix = ` ${paint(color, icon)} ${truncate(flat(title), titleWidth, '…', true)}  ${bar}  ${score}  `;
     const owner = lead.owners[0];
     const issue = attention.find(ask => ask.refs.some(ref => ref.member === owner));
-    const seq = issue?.refs.findLast(ref => ref.seq)?.seq;
+    const seq = issue?.refs.find(ref => ref.seq)?.seq;
     const badge = ` ${label}` + (seq ? ` #${seq}` : '');
     const name = truncate(flat(owner), Math.max(1, width - visibleWidth(prefix + badge)), '…');
     const detail = issue?.why || (lead.note && lead.note !== lead.state ? lead.note : '');
@@ -103,6 +109,8 @@ export class BoardView {
   private postId = 0;
   private scroll = 0;
   private scrollMax = 0;
+  private messagePage = 1;
+  private staleTimer?: NodeJS.Timeout;
   private conversation?: AgentDetail;
   private overview?: OverviewView;
   private message?: { post: Post; width: number; rows: string[] };
@@ -115,9 +123,42 @@ export class BoardView {
   constructor(private board: Board, private options: Options) {
     this.pane = options.focus ?? 'posts';
     this.unsubscribe = board.subscribe(() => {
-      this.overview = undefined;
+      this.invalidateOverview();
       options.refresh();
     });
+  }
+
+  private invalidateOverview() {
+    clearTimeout(this.staleTimer);
+    this.staleTimer = undefined;
+    this.overview = undefined;
+  }
+
+  private project() {
+    if (this.overview) return this.overview;
+    const now = Date.now(), staleMs = 180_000;
+    const { board } = this;
+    const { view } = buildOverview(board, { now, staleMs, imageRoots: this.options.ctx ? [this.options.ctx.cwd] : [] });
+    this.overview = view;
+    if (board.completed || board.done || this.disposed || this.diff) return view;
+    // One wake at the next actual deadline, not a polling loop. For active
+    // and queued work the first numbered ref is the latest post or assignment.
+    let next = Infinity;
+    for (const work of view.workstreams) {
+      if (work.stale || (work.state !== 'active' && work.state !== 'queued')) continue;
+      const seq = work.refs.find(ref => ref.seq)?.seq;
+      const last = seq ? board.posts[seq - 1].time : 0;
+      const started = board.members.get(work.owners[0])!.started;
+      next = Math.min(next, Math.max(started, last) + staleMs);
+    }
+    if (Number.isFinite(next)) {
+      this.staleTimer = setTimeout(() => {
+        this.invalidateOverview();
+        this.options.refresh();
+      }, next - now);
+      this.staleTimer.unref();
+    }
+    return view;
   }
 
   private animate(enabled: boolean) {
@@ -135,6 +176,7 @@ export class BoardView {
 
   dispose() {
     this.disposed = true;
+    this.invalidateOverview();
     this.animate(false);
     this.unsubscribe();
   }
@@ -161,11 +203,13 @@ export class BoardView {
 
   private async showDiff(ctx: ExtensionContext) {
     this.diff = true;
+    this.invalidateOverview();
     this.animate(false);
     try {
       await openDiff(ctx);
     } finally {
       this.diff = false;
+      this.invalidateOverview();
       if (!this.disposed) this.options.refresh();
     }
   }
@@ -181,7 +225,7 @@ export class BoardView {
     }
     const { posts, index, post } = this.selection();
     const target = this.pane === 'agents' ? this.member : post?.author;
-    const delta = movement(key, Math.max(1, this.options.rows() - 5));
+    const delta = movement(key, this.pane === 'message' ? this.messagePage : Math.max(1, this.options.rows() - 5));
     if (key === 'escape') {
       if (this.zoom) this.zoom = false;
       else if (this.pane === 'message') this.pane = 'posts';
@@ -200,6 +244,7 @@ export class BoardView {
       this.pane = 'posts';
     } else if ((key === 'o' || (key === 'enter' && this.pane === 'agents')) && target) {
       this.animate(false);
+      this.invalidateOverview();
       this.conversation = new AgentDetail(this.board, target, this.options.ctx);
     } else if ((key === 'enter' || key === 'space') && post) {
       this.pane = this.pane === 'message' ? 'posts' : 'message';
@@ -313,10 +358,10 @@ export class BoardView {
     };
     const sections = focus ? 1 : 3;
     let room = height - lines.length - footer.length - sections * (roomy ? 2 : Number(height >= 3));
-    if (!focus) {
-      this.overview ??= buildOverview(board, { imageRoots: this.options.ctx ? [this.options.ctx.cwd] : [] }).view;
+    if (focus) this.invalidateOverview();
+    else {
       const reserve = height >= 28 ? 9 : 4;
-      const overview = overviewRows(board, this.overview, w, room - reserve - Number(roomy));
+      const overview = overviewRows(board, this.project(), w, room - reserve - Number(roomy), pane === 'agents' ? this.member : undefined);
       if (overview.length) {
         if (roomy) lines.push(rule);
         lines.push(...overview);
@@ -356,6 +401,7 @@ export class BoardView {
         this.message = { post, width: w, rows: wrap(clean(post.body), Math.max(1, w - 2)) };
       }
       const text = post ? this.message!.rows : [];
+      this.messagePage = Math.max(1, room);
       this.scrollMax = Math.max(0, text.length - room);
       this.scroll = clamp(this.scroll, this.scrollMax);
       const range = this.scrollMax ? ` · ${this.scroll + 1}–${Math.min(text.length, this.scroll + room)} / ${text.length}` : '';

@@ -178,6 +178,7 @@ test('only visible busy sprites request 200ms redraws and close releases the tim
     expect(f.changes).toBe(0);
     jest.advanceTimersByTime(1);
     expect(text.changes).toBe(0);
+    text.view.dispose();
     expect(f.changes).toBe(1);
     expect(f.view.render(120)).not.toEqual(before);
     f.press('z');
@@ -198,6 +199,61 @@ test('only visible busy sprites request 200ms redraws and close releases the tim
   } finally {
     jest.useRealTimers();
   }
+});
+
+test('time alone refreshes stale overview without polling idle or hidden panels', () => {
+  jest.useFakeTimers();
+  try {
+    const f = fixture();
+    // Keep the active task on its own row, not behind the group's blocker.
+    f.board.plan = undefined;
+    expect(f.screen()).not.toContain('Güncel değil');
+    jest.advanceTimersByTime(179999);
+    expect(f.changes).toBe(0);
+    jest.advanceTimersByTime(1);
+    expect(f.changes).toBe(1);
+    expect(f.screen()).toContain('Güncel değil');
+    f.board.post('ui', 'İşlem sürüyor', 'working');
+    expect(f.screen()).not.toContain('Güncel değil');
+    f.press('z');
+    f.screen();
+    const before = f.changes;
+    jest.advanceTimersByTime(180000);
+    expect(f.changes).toBe(before);
+    f.press('z');
+    expect(f.screen()).toContain('Güncel değil');
+    f.view.dispose();
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test('unplanned teams show all workers when tall and follow roster selection in limited space', () => {
+  const { board, press, screen } = fixture();
+  board.plan = undefined;
+  for (let i = 1; i <= 9; i++) {
+    const name = `worker-${i}`;
+    board.update({ ...board.members.get('test')!, name, brief: `Görev ${i}` });
+  }
+  const tall = screen(120, 54).split('Ekip')[0];
+  expect(tall.split('\n').filter(row => row.includes('■'))).toHaveLength(12);
+  expect(tall).toContain('worker-9');
+  expect(screen(80, 20).split('Ekip')[0]).toMatch(/test.*Engel #3/);
+  press('\t', 'G');
+  expect(screen(80, 20).split('Ekip')[0]).toContain('worker-9');
+});
+
+test('page-down continues at the next visible message line, never at a screen-sized offset', () => {
+  const { board, press, screen } = fixture();
+  board.post('ui', Array.from({ length: 110 }, (_, i) => `satır ${i + 1}`).join('\n'));
+  press('\r');
+  const page = () => [...screen(120, 36).split('Mesaj · #4')[1].matchAll(/satır (\d+)/g)].map(m => Number(m[1]));
+  const first = page();
+  expect(first[0]).toBe(1);
+  press('\x1b[6~');
+  expect(page()[0]).toBe(first.at(-1)! + 1);
+  press('\x1b[5~');
+  expect(page()).toEqual(first);
 });
 
 test('compact group rows align two-digit scores and reserve room for long blocker names', () => {
