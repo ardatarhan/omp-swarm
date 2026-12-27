@@ -1,0 +1,66 @@
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { Board, type BoardEvent } from "./board.ts";
+
+const key = "omp-swarm.v1";
+
+/** Custom data is untyped on disk. Check the containers and sequence used by the reducer. */
+function replayable(event: BoardEvent, nextPost: number): boolean {
+  switch (event.type) {
+    case "start":
+      return typeof event.goal === "string" && typeof event.title === "string";
+    case "title":
+      return typeof event.title === "string";
+    case "member":
+      return typeof event.member?.name === "string" && Number.isSafeInteger(event.member.cursor) &&
+        event.member.cursor >= 0 && (!event.member.delivered || Array.isArray(event.member.delivered));
+    case "post":
+      return event.post?.id === nextPost && typeof event.post.author === "string" &&
+        typeof event.post.body === "string" && Array.isArray(event.post.to);
+    case "history":
+      return typeof event.name === "string" && Array.isArray(event.messages);
+    case "compact":
+      return typeof event.name === "string" && typeof event.compaction?.summary === "string" &&
+        Number.isSafeInteger(event.compaction.from);
+    case "plan":
+      return !!event.plan?.goal && !!event.plan.tasks && Array.isArray(event.plan.threads);
+    case "narration":
+      return typeof event.narration?.running_summary === "string" && Number.isSafeInteger(event.narration.as_of_seq);
+    case "dispatch":
+      return (event.state === "warned" || event.state === "pending") &&
+        (event.goal === undefined || typeof event.goal === "string");
+    case "complete":
+    case "resume":
+    case "finish":
+      return true;
+    default:
+      return false;
+  }
+}
+
+/** Replay only the current branch's latest team, without resuming any live work. */
+export function restore(pi: ExtensionAPI, ctx: ExtensionContext): Board {
+  const board = new Board();
+  const branch = ctx.sessionManager.getBranch();
+  const start = branch.findLastIndex(entry => entry.type === "custom" && entry.customType === key &&
+    (entry.data as BoardEvent | undefined)?.type === "start");
+  if (start >= 0) {
+    for (let i = start; i < branch.length; i++) {
+      const entry = branch[i];
+      if (entry.type !== "custom" || entry.customType !== key) continue;
+      const event = entry.data as BoardEvent | undefined;
+      if (!event?.type) continue;
+      if (!replayable(event, board.posts.length + 1)) {
+        // An incomplete start is still a boundary. Never attach its events to the previous team.
+        if (event.type === "start") break;
+        continue;
+      }
+      board.apply(event);
+    }
+    for (const member of board.members.values()) {
+      if (member.state === "working") member.state = "waiting";
+      member.activity = "";
+    }
+  }
+  board.save = event => pi.appendEntry(key, event);
+  return board;
+}
