@@ -1,0 +1,520 @@
+// Adapted from pi-swarm's coordinator (MIT, see LICENSE).
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
+import { formatPost, observer, type Board, type BoardEvent, type Member, type Narration, type Post, type Stage } from './board.ts';
+import { canonical } from './claims.ts';
+import { admit, configured, describeLimits, describeRoles, loadConfig, missing, type MemberSettings } from './config.ts';
+import { allowed } from './host.ts';
+import { restore } from './journal.ts';
+import { createMonitor, createNarrator, publishOverview } from './observers.ts';
+import { buildOverview, isTurkish, overviewDir, setPlan, writeOverview, type Overview } from './overview.ts';
+import { WorkerPool } from './pool.ts';
+import type { Command } from './tools.ts';
+import { removeCopy, sweepCopies, workingCopy, type CopyScope } from './workspace.ts';
+
+export function canFinish(before: number, now: number, dispatch: Board['dispatch'], busy: number, closed: boolean) {
+  return before === now && dispatch === 'assigned' && busy === 0 && !closed;
+}
+
+function bundled(role: 'coordinator' | 'pane') {
+  return readFileSync(new URL(`../resources/${role}/SKILL.md`, import.meta.url), 'utf8').replace(/^---\n[\s\S]*?\n---\s*/, '');
+}
+
+const assigned = 'Assign a worker first: add one or mention a live worker in post_to_board.';
+const complete = 'Task complete. Give the user the verified result. The team remains on standby.';
+const changed = 'Swarm changed. Review the latest reports before retrying finish.';
+const coordinator = 'coordinator';
+
+export class Swarm {
+  readonly board: Board;
+  allowNarrator = false;
+  overviewDir?: string;
+  private readonly pool: WorkerPool;
+  private readonly sessionId: string;
+  private owner?: CopyScope;
+  private readonly lifetime = new AbortController();
+  private readonly doneReports = new Set<string>();
+  private readonly waiters = new Set<(report: string) => void>();
+  private readonly states = new Map<string, Member['state']>();
+  private readonly monitor;
+  private readonly requestNarration;
+  private timer?: Timer;
+  private snapshot?: Overview;
+  private exportFailed = false;
+  private workVersion = 0;
+  private goalVersion = 0;
+  private mutation?: Promise<string>;
+  private shutdown?: Promise<void>;
+
+  constructor(readonly pi: ExtensionAPI, public ctx: ExtensionContext) {
+    this.board = restore(pi, ctx);
+    this.sessionId = ctx.sessionManager.getSessionId();
+    if (this.board.id) this.owner = { sessionId: this.sessionId, boardId: this.board.id };
+    this.pool = new WorkerPool(this);
+    this.monitor = createMonitor(this.board, () => {
+      this.refresh();
+      this.workVersion++;
+      this.pool.send(this.member('monitor'), { kind: 'wake', text: 'Check the latest public posts for an unresolved stall. Alert @coordinator once with post IDs and the next step, then wait.' });
+    });
+    this.requestNarration = createNarrator(this.board, async () => {
+      if (!this.active) return;
+      this.pool.send(this.member('narrator'), { kind: 'wake', text: 'Review the latest public board and overview. Publish a current summary, then wait.' });
+      await this.pool.idle('narrator');
+    });
+    for (const m of this.board.members.values()) this.states.set(m.name, m.state);
+    const save = this.board.save;
+    this.board.save = event => {
+      if (this.lifetime.signal.aborted) return;
+      save(event);
+      this.onEvent(event);
+    };
+    if (this.board.goal) this.refresh();
+  }
+
+  get active() {
+    return !this.lifetime.signal.aborted && !!this.board.goal && !this.board.done;
+  }
+
+  /** Session manager getters can point at a different session by the time shutdown settles. */
+  get copyScope(): CopyScope {
+    if (!this.owner) throw new Error('Missing swarm identity for working copy.');
+    return this.owner;
+  }
+
+  private assertActive() {
+    if (!this.active) throw new Error('No active swarm or swarm closed');
+  }
+
+  private warn(text: string) {
+    if (this.ctx.hasUI) this.ctx.ui.notify(text, 'warning');
+    else console.error(text);
+  }
+
+  private onEvent(event: BoardEvent) {
+    if (event.type === 'history' || event.type === 'compact') return;
+    let narrate = event.type === 'title' || event.type === 'plan' || (event.type === 'post' && !event.post.final);
+    if (event.type === 'member') {
+      const { name, state } = event.member;
+      const previous = this.states.get(name);
+      if (previous === state) return; // Read cursors and tool activity aren't public progress.
+      this.states.set(name, state);
+      if (!observer(name) && name !== coordinator) {
+        if (previous === 'working' && state === 'waiting') this.monitor.progress();
+        if (state === 'killed' || state === 'paused') this.workVersion++;
+        narrate = state === 'killed';
+      }
+    }
+    if (event.type === 'complete' || event.type === 'finish' ||
+        (event.type === 'member' && event.member.state === 'killed' && !this.board.tasks.length)) this.unwatch();
+    this.refresh();
+    if (narrate) this.narrate();
+  }
+
+  private narrate() {
+    if (!this.board.members.get('narrator')?.narrator) return;
+    void this.requestNarration().catch(() => {
+      if (this.active) this.warn('Swarm narrator could not finish the update.');
+    });
+  }
+
+  private watch() {
+    if (this.timer !== undefined || this.board.members.get('monitor')?.state !== 'waiting') return;
+    this.timer = this.ctx.setInterval(() => {
+      if (this.active && !this.board.completed) this.monitor.tick(Date.now(), !!this.mutation || (!this.waiters.size && !this.ctx.isIdle()));
+    }, 5000);
+  }
+
+  private unwatch() {
+    clearInterval(this.timer);
+    this.timer = undefined;
+  }
+
+  overview(): Overview {
+    return this.snapshot ??= buildOverview(this.board);
+  }
+
+  private refresh() {
+    this.snapshot = undefined;
+    const file = this.ctx.sessionManager.getSessionFile();
+    if (!file || !this.board.id || this.exportFailed) return;
+    try {
+      const root = join(dirname(file), 'swarm');
+      const dir = overviewDir(root, this.sessionId, this.board.id);
+      this.snapshot = buildOverview(this.board, { imageRoots: [dir] });
+      this.overviewDir = writeOverview(root, this.sessionId, this.board.id, this.snapshot);
+    } catch {
+      this.snapshot = this.overviewDir = undefined;
+      this.exportFailed = true;
+      this.warn('Swarm overview export disabled. Check the session directory permissions and overview size.');
+    }
+  }
+
+  publishOverview(narration: Narration) {
+    this.assertActive();
+    return publishOverview(this.board, narration);
+  }
+
+  coordinatorPrompt(): string {
+    const config = loadConfig(this.ctx);
+    // Only schema-constrained role names and numeric limits belong in the system prompt.
+    // Project-selected skill names, goal text, posts and member reports are untrusted.
+    const roles = Object.fromEntries(Object.keys(config.models).map(name => [name, {}]));
+    return [bundled('coordinator'), bundled('pane'), describeRoles(roles), describeLimits(config),
+      `Maximum live workers: ${config.maxWorkers}.`,
+      this.board.dispatch === 'assigned' ? '' : assigned,
+    ].filter(Boolean).join('\n\n');
+  }
+
+  private currentModel() {
+    const model = this.ctx.model;
+    if (!model) throw new Error('Select a model first with /model.');
+    return `${model.provider}/${model.id}`;
+  }
+
+  private models() {
+    return this.ctx.models.list().map(m => `${m.provider}/${m.id}`);
+  }
+
+  private access() {
+    return { defaultModel: this.currentModel(), models: this.models(), skills: this.ctx.skills.map(s => s.name) };
+  }
+
+  private makeMember(name: string, brief: string, settings: MemberSettings): Member {
+    return {
+      ...settings, name, brief, level: settings.level ?? this.pi.getThinkingLevel() ?? 'off', cwd: this.ctx.cwd,
+      state: 'waiting', stage: 'waiting', cursor: 0, started: Date.now(), activity: '',
+    };
+  }
+
+  private member(name: string): Member {
+    const m = this.board.members.get(name);
+    if (!m || m.state === 'killed') throw new Error(`Unknown or retired member @${name}`);
+    return m;
+  }
+
+  async start(goal: string): Promise<void> {
+    this.lifetime.signal.throwIfAborted();
+    if (!goal.trim()) throw new Error('Provide a swarm goal.');
+    const model = this.currentModel();
+    this.goalVersion++;
+    this.workVersion++;
+    this.doneReports.clear();
+    if (this.active) {
+      this.board.record({ type: 'dispatch', state: 'pending', goal });
+      if (this.board.completed) this.board.record({ type: 'resume' });
+      const lead = this.member(coordinator);
+      Object.assign(lead, { brief: goal, model, stage: 'waiting' });
+      this.board.update(lead);
+    } else {
+      this.states.clear();
+      this.owner = { sessionId: this.sessionId, boardId: crypto.randomUUID() };
+      this.board.record({ type: 'start', id: this.owner.boardId, goal, title: goal.replace(/\s+/g, ' ').slice(0, 52) });
+      this.board.update(this.makeMember(coordinator, goal, { model }));
+    }
+  }
+
+  /** Conversation can supersede an in-flight result without reopening a completed task. */
+  userInput() { this.workVersion++; }
+
+  /** Called for Hub steering as well as work dispatched through our own mailbox. */
+  hubWork(name: string) {
+    this.assertActive();
+    this.member(name);
+    this.workVersion++;
+    this.doneReports.delete(name);
+    if (observer(name)) return;
+    if (this.board.completed) this.board.record({ type: 'resume' });
+    this.monitor.progress();
+    this.watch();
+  }
+
+  direct(name: string, text: string): boolean {
+    const m = this.board.members.get(name);
+    if (!this.active || !text.trim() || !m || name === coordinator || observer(name) || m.state === 'killed' || m.state === 'paused') return false;
+    this.hubWork(name);
+    this.pool.send(m, { kind: 'private', text });
+    return true;
+  }
+
+  post(author: string, message: string, stage?: Stage, hubDelivery = true): Post {
+    this.assertActive();
+    const { post, warnings } = this.board.post(author, message, stage);
+    if (warnings.length) this.warn(warnings.join(' · '));
+    if (stage === 'done') this.doneReports.add(author);
+    else this.doneReports.delete(author);
+    if (!observer(author)) this.monitor.progress();
+    for (const name of post.to) {
+      if (name === coordinator) {
+        if (this.waiters.size) {
+          const text = formatPost(post);
+          for (const notify of this.waiters) notify(text);
+          this.waiters.clear();
+          this.board.delivered(this.member(coordinator), [post.id]);
+        } else if (!hubDelivery) {
+          // A registered Hub turn already wakes its owner. Only pre-registration failures need this.
+          this.pi.sendMessage({ customType: 'swarm-mention', display: false,
+            content: `Public report #${post.id} for @coordinator. Use read_board to review it.` },
+          { triggerTurn: true, deliverAs: 'aside' });
+        }
+      } else if (!observer(name)) {
+        const m = this.member(name);
+        if (m.state === 'paused') {
+          this.warn(`@${name} is paused. Select a working model before resuming.`);
+          continue;
+        }
+        this.hubWork(name);
+        this.pool.send(m, { kind: 'public', post });
+      }
+    }
+    return post;
+  }
+
+  private busy() {
+    return this.board.roster.filter(m => m.name !== coordinator && m.name !== 'narrator' &&
+      (m.state === 'working' || this.pool.busy(m.name)));
+  }
+
+  async waitForWorkers(signal?: AbortSignal): Promise<string> {
+    this.assertActive();
+    const cancel = signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal;
+    cancel.throwIfAborted();
+    const lead = this.member(coordinator);
+    for (let i = lead.cursor; i < this.board.posts.length; i++) {
+      const post = this.board.posts[i];
+      if (post.to.includes(coordinator) && !lead.delivered?.includes(post.id)) return this.board.read(lead);
+    }
+    const busy = this.busy();
+    if (!busy.length) return `Workers parked.\n${this.board.read(lead)}`;
+    const report = Promise.withResolvers<string>();
+    const abort = () => report.reject(cancel.reason);
+    cancel.addEventListener('abort', abort, { once: true });
+    this.waiters.add(report.resolve);
+    try {
+      const idle = Promise.all(busy.map(m => this.pool.idle(m.name)));
+      const text = await Promise.race([report.promise, idle]);
+      cancel.throwIfAborted();
+      if (typeof text === 'string') return text;
+      const state = this.busy().length ? 'Worker activity changed.' : 'Workers parked.';
+      return `${state}\n${this.board.read(lead)}`;
+    } finally {
+      this.waiters.delete(report.resolve);
+      cancel.removeEventListener('abort', abort);
+    }
+  }
+
+  private status() {
+    const lines = this.board.roster.map(m => {
+      const scope = m.readOnly ? 'read-only' : m.paths?.join(', ') || 'shared scope';
+      const copy = m.integrator ? ` · ${m.cwd}${m.branch ? ` (${m.branch})` : ''} → @${m.integrator}` : '';
+      return `@${m.name}: ${m.state} / ${m.stage} · ${m.model} · ${scope}${copy}`;
+    });
+    if (this.overviewDir) lines.push(`Overview and screenshots: ${this.overviewDir}`);
+    return lines.join('\n');
+  }
+
+  private setTitle(value?: string) {
+    const title = value?.trim();
+    if (title && title !== this.board.title) this.board.record({ type: 'title', title });
+  }
+
+  async manage(command: Command, signal?: AbortSignal): Promise<string> {
+    this.assertActive();
+    signal?.throwIfAborted();
+    const { action, name = '', title } = command;
+    if (action !== 'add') this.setTitle(title);
+    if (action === 'status') return this.status();
+    if (action === 'models') return this.models().join('\n');
+    if (action === 'plan') return setPlan(this.board, command.plan);
+    if (action === 'finish') return this.finish(command.summary, signal);
+    if (name === coordinator) throw new Error('Cannot manage the coordinator');
+    if (this.mutation) throw new Error('Wait for the pending team change to finish.');
+    this.workVersion++;
+    this.mutation = action === 'add' ? this.add(command, signal) : this.change(command, signal);
+    try { return await this.mutation; }
+    finally { this.mutation = undefined; }
+  }
+
+  private async change({ action, name = '', model }: Command, signal?: AbortSignal) {
+    const m = this.member(name);
+    if (action === 'kill') {
+      m.state = 'killed';
+      m.activity = '';
+      this.board.update(m);
+      this.doneReports.delete(name);
+      if (name === 'monitor') this.unwatch();
+      const scope = m.integrator ? this.copyScope : undefined;
+      await this.pool.close(name);
+      const result = scope && await removeCopy(m.cwd, scope);
+      if (result && !result.removed) this.warn(result.note);
+      return `Killed @${name}.${result ? ` ${result.note}` : ''}`;
+    }
+    if (action !== 'model' || !model || m.state === 'working' || this.pool.busy(name)) {
+      throw new Error('Specify a model and a waiting or paused member');
+    }
+    const next = configured(loadConfig(this.ctx).models, name, this.access(), model);
+    const goal = this.goalVersion;
+    await this.pool.close(name);
+    this.assertActive();
+    signal?.throwIfAborted();
+    if (goal !== this.goalVersion || this.member(name) !== m) throw new Error(changed);
+    m.model = next.model;
+    m.models = next.models;
+    m.spread = next.spread;
+    m.error = undefined;
+    m.state = 'waiting';
+    this.board.update(m);
+    if (name === 'narrator') this.narrate();
+    else if (!observer(name)) {
+      this.hubWork(name);
+      this.pool.send(m, { kind: 'wake', text: 'Model switched. Resume your assignment if unfinished.' });
+    }
+    return this.status();
+  }
+
+  private fork(name: string) {
+    const source = this.member(name);
+    if (observer(name)) throw new Error('Cannot fork an observer.');
+    if (name !== coordinator) {
+      if (source.state === 'working' || this.pool.busy(name)) throw new Error('Wait for the source worker to park before forking.');
+      return this.board.context(name);
+    }
+    const messages = this.ctx.sessionManager.getBranch().flatMap(entry => entry.type === 'message' ? [entry.message] : [])
+      .filter(m => m.role === 'user' || m.role === 'assistant' || m.role === 'toolResult');
+    // The coordinator can still be in the middle of the add tool call.
+    if (messages.at(-1)?.role === 'assistant') messages.pop();
+    return messages;
+  }
+
+  private async add(command: Command, signal?: AbortSignal) {
+    const { name = '', count, brief, model, fork, readOnly, paths, workspace, integrator } = command;
+    if (name === 'monitor') return 'Monitor is assigned automatically with the first worker.';
+    const config = loadConfig(this.ctx);
+    const access = this.access();
+    const tr = isTurkish(this.board.goal);
+    if (name === 'narrator') {
+      if (!this.allowNarrator) throw new Error('Only an explicit user request can enable the narrator.');
+      if (this.board.members.has(name) || Object.keys(command).some(key => key !== 'action' && key !== 'name')) {
+        throw new Error('Add the narrator once, with only action and name.');
+      }
+      const m = this.makeMember(name, tr ? 'Ortak ilerlemeyi özetle.' : 'Summarize public progress.', configured(config.models, name, access));
+      m.narrator = true;
+      this.board.update(m);
+      this.narrate();
+      return this.status();
+    }
+    if (!brief?.trim() || Buffer.byteLength(brief) > 9200) throw new Error('Provide a public brief of 1–9200 bytes.');
+    this.board.recipients(brief);
+    const batch = admit(config, this.board.roster, [{ name, count, model }], access);
+    if (workspace === 'copy') {
+      if (!integrator || observer(integrator) || this.member(integrator).readOnly) throw new Error('Name a live writable integrator for each copy.');
+    } else if (integrator) throw new Error('Only a working copy needs an integrator.');
+    const history = fork ? this.fork(fork) : undefined;
+    const workers = batch.workers.map(settings => {
+      const m = this.makeMember(settings.name, brief, settings);
+      m.paths = paths;
+      m.readOnly = readOnly;
+      m.integrator = integrator;
+      m.fork = fork;
+      return m;
+    });
+    const goal = this.goalVersion;
+    const scope = workspace === 'copy' ? this.copyScope : undefined;
+    const copies: string[] = [];
+    const check = () => {
+      this.assertActive();
+      signal?.throwIfAborted();
+      if (goal !== this.goalVersion) throw new Error(changed);
+    };
+    try {
+      for (const m of workers) {
+        check();
+        if (scope) {
+          const copy = await workingCopy(this.ctx.cwd, m.name, scope);
+          copies.push(copy.cwd);
+          Object.assign(m, copy);
+          check();
+        }
+        // Validate all paths before publishing any worker. Pool resolves them again at execution.
+        if (paths && (workspace === 'copy' || m === workers[0])) {
+          for (const path of paths) await canonical(m.cwd, path);
+        }
+      }
+      check();
+    } catch (error) {
+      if (scope) for (const note of await sweepCopies(copies, scope)) this.warn(note);
+      throw error;
+    }
+    this.setTitle(command.title);
+    if (batch.monitor) {
+      const brief = tr ? 'İlerleme durduğunda engeli bildir.' : 'Report a stall only when progress has stopped.';
+      this.board.update(this.makeMember('monitor', brief, batch.monitor));
+    }
+    for (const m of workers) {
+      this.board.update(m);
+      if (history?.length) this.board.record({ type: 'history', name: m.name, messages: history });
+    }
+    const lines: string[] = [];
+    const parent = this.pi.getActiveTools();
+    for (const m of workers) {
+      this.hubWork(m.name);
+      // Mentions in the brief describe handoffs; do not dispatch them as additional work.
+      const { post, warnings } = this.board.post(coordinator, `@${m.name} ${brief}`, undefined, 'brief');
+      this.pool.send(m, { kind: 'public', post });
+      const tools = allowed(m.tools ?? [], parent, !!m.readOnly);
+      lines.push(`Brief #${post.id} @${m.name}`, ...warnings, ...missing(m, { tools, skills: access.skills }));
+    }
+    return `${lines.join('\n')}\n${this.status()}`;
+  }
+
+  private async finish(summary?: string, signal?: AbortSignal) {
+    if (this.board.dispatch !== 'assigned') throw new Error(assigned);
+    if (!summary?.trim()) throw new Error('Provide a public summary.');
+    if (this.mutation) throw new Error(changed);
+    if (this.board.completed) return complete;
+    const before = this.workVersion;
+    const seq = this.board.posts.length;
+    const busy = this.busy();
+    // A worker can post its done report immediately before parking. Never wait for unrelated work.
+    if (busy.length && busy.every(m => this.doneReports.has(m.name))) {
+      const timer = new AbortController();
+      const cancel = AbortSignal.any([timer.signal, this.lifetime.signal, ...(signal ? [signal] : [])]);
+      try {
+        await Promise.race([Promise.all(busy.map(m => this.pool.idle(m.name))), delay(3000, undefined, { signal: cancel })]);
+        cancel.throwIfAborted();
+      } finally { timer.abort(); }
+      if (this.board.completed) return complete;
+    }
+    const remaining = this.busy().length;
+    if (seq !== this.board.posts.length || busy.some(m => m.state !== 'waiting' && m.state !== 'working')) throw new Error(changed);
+    if (!canFinish(before, this.workVersion, this.board.dispatch, remaining, !this.active)) {
+      if (remaining) throw new Error('Workers are still working. Wait for the reports, then retry finish.');
+      throw new Error(changed);
+    }
+    this.board.post(coordinator, summary, 'done', 'final');
+    this.board.record({ type: 'complete' });
+    return complete;
+  }
+
+  stop(): Promise<void> {
+    if (this.shutdown) return this.shutdown;
+    if (this.active) this.board.record({ type: 'finish' });
+    return this.shutdown = this.close(true);
+  }
+
+  dispose(): Promise<void> {
+    return this.shutdown ??= this.close(false);
+  }
+
+  private async close(cleanup: boolean) {
+    this.lifetime.abort();
+    this.unwatch();
+    const scope = this.owner;
+    const pending = this.mutation && Promise.allSettled([this.mutation]);
+    await Promise.all([this.pool.close(), pending]);
+    if (!cleanup || !scope) return;
+    const copies = this.board.tasks.filter(m => m.integrator).map(m => m.cwd);
+    for (const note of await sweepCopies(copies, scope)) this.warn(note);
+  }
+}
