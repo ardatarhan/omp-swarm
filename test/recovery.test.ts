@@ -364,6 +364,39 @@ test('a native display-only summary never replaces recoverable history; a full t
   expect(full?.summary).toBe('All prior work');
 });
 
+test('a native full snapshot only replaces work up through the covered entry, even after late commits', () => {
+  const session = branchFixture();
+  const manager = session.sessionManager;
+  const summary = 'Initial assignment completed';
+  const prior = [brief, assistant('done'), result('done', 'already executed')];
+  seedBranch(session, prior);
+  const providerReplayThroughEntryId = manager.getLeafId()!;
+  const late = [{ ...brief, content: 'new instruction', timestamp: 50 }, assistant('new'), result('new', 'pending follow-up')];
+  for (const message of late) manager.appendMessage(message);
+  const preserveData = { anthropicCompaction: { provider: 'anthropic', content: summary } };
+  manager.appendCompaction(summary, undefined, '', 5000, { preserveData, providerReplayThroughEntryId });
+  const history: AgentMessage[] = [...prior, ...late];
+  const event = { summary, firstKeptEntryId: '', preserveData, providerReplayThroughEntryId };
+  const compacted = workerCompaction(history, manager.getBranch(), event);
+  expect(compacted?.from).toBe(3);
+  expect(history.slice(compacted?.from)).toEqual(manager.buildSessionContext().messages.slice(1));
+  expect(workerCompaction(history, manager.getBranch(), { summary, firstKeptEntryId: '' })?.from).toBe(3);
+  expect(workerCompaction(history, manager.getBranch(), { ...event, providerReplayThroughEntryId: 'missing' })).toBeUndefined();
+});
+
+test('manual Spotlight and Shake statistics leave the prior portable summary in place', () => {
+  const session = branchFixture();
+  const history = [brief, assistant('done'), result('done', 'already executed')];
+  seedBranch(session, history);
+  const manager = session.sessionManager;
+  const firstKeptEntryId = manager.getBranch()[1].id;
+  manager.appendCompaction('retain this summary', undefined, firstKeptEntryId, 5000);
+  for (const method of ['spotlight', 'shake']) {
+    const maintenance = { summary: 'Cleared 100 tokens', firstKeptEntryId, details: { method, tokensFreed: 100 } };
+    expect(workerCompaction(history, manager.getBranch(), maintenance)).toBeUndefined();
+  }
+});
+
 test('continuation removes failed assistant and unexecuted results together from active history and branch', () => {
   const session = branchFixture();
   const history = [brief, assistant('done'), result('done', 'completed once')];

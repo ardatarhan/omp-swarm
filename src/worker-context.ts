@@ -35,15 +35,25 @@ export function seedBranch(session: BranchSession, history: readonly AgentMessag
  * a reopened or forked worker falls back to the last portable boundary and full raw tail. */
 export function workerCompaction(
   history: readonly AgentMessage[], branch: readonly SessionEntry[],
-  result: Pick<CompactionResult, 'firstKeptEntryId' | 'summary' | 'preserveData'>,
+  result: Pick<CompactionResult, 'firstKeptEntryId' | 'summary' | 'preserveData' | 'providerReplayThroughEntryId' | 'details'>,
 ): Compaction | undefined {
-  const { firstKeptEntryId, summary } = result;
-  const stored = branch.findLast(entry => entry.type === 'compaction');
-  if (result.preserveData?.openaiRemoteCompaction || (stored?.type === 'compaction' &&
-      stored.firstKeptEntryId === firstKeptEntryId && stored.summary === summary && stored.preserveData?.openaiRemoteCompaction)) return;
-  if (!firstKeptEntryId) return compactionOf(history, history.length, summary);
-  const cut = branch.findIndex(entry => entry.id === firstKeptEntryId);
-  if (cut < 0) return;
+  const { firstKeptEntryId, summary, details } = result;
+  // Manual shake and Spotlight report maintenance statistics, not a replacement summary.
+  if (details && typeof details === 'object' && 'method' in details &&
+      (details.method === 'spotlight' || details.method === 'shake')) return;
+  const index = branch.findLastIndex(entry => entry.type === 'compaction');
+  const latest = branch[index];
+  const stored = latest?.type === 'compaction' && latest.firstKeptEntryId === firstKeptEntryId &&
+    latest.summary === summary ? latest : undefined;
+  if (result.preserveData?.openaiRemoteCompaction || stored?.preserveData?.openaiRemoteCompaction) return;
+  const snapshot = result.providerReplayThroughEntryId ?? stored?.providerReplayThroughEntryId;
+  let cut = stored ? index : branch.length;
+  if (firstKeptEntryId || snapshot) {
+    const boundary = branch.findIndex(entry => entry.id === (firstKeptEntryId || snapshot));
+    if (boundary < 0 || boundary >= cut) return;
+    // A blank first-kept ID covers the whole snapshot, not later work completed before commit.
+    cut = firstKeptEntryId ? boundary : boundary + 1;
+  }
   // Walk backwards so equal timestamps don't select a later result in the same tool batch.
   let from = history.length;
   for (let i = branch.length - 1; i >= cut; i--) {
