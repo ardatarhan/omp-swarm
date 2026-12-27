@@ -1,0 +1,122 @@
+import { setTimeout as sleep } from 'node:timers/promises';
+
+export type LimitKind = 'quota' | 'busy' | 'refused';
+
+const quota = /quota|usage.?limit|allowance|out of (?:budget|credits)|billing|available balance|insufficient (?:balance|credits)|spend(?:ing)?[ _-]?(?:limit|cap)|"code"\s*:\s*"?1308(?!\d)|not available on .* plan/i;
+const throttled = /\b(?:429|529)\b|rate.?limit|too many requests|overloaded|throttl|\bbusy\b|at capacity|high demand|resource.?exhausted/i;
+const transient = /\b(?:408|500|502|503|504|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ECONNREFUSED)\b|fetch failed|connection (?:reset|closed)|timed? ?out|service unavailable/i;
+
+/** Classify a final provider error, not a user cancellation or an intermediate SDK attempt. */
+export function limitKind(errorMessage: string): LimitKind | undefined {
+  if (/client_attestation_denied/i.test(errorMessage)) return 'refused';
+  if (quota.test(errorMessage)) return 'quota';
+  if (throttled.test(errorMessage) || transient.test(errorMessage)) return 'busy';
+}
+
+export function isThrottled(errorMessage: string): boolean {
+  return throttled.test(errorMessage) && !quota.test(errorMessage);
+}
+
+/** Accept an OMP auto_retry_start event or the timing fields of an HTTP failure. */
+export type RetryHint = {
+  errorMessage?: string;
+  delayMs?: number;
+  retryAfterMs?: number;
+  retryAfter?: string | null;
+};
+
+export function retryAfterMs(hint: RetryHint, now = Date.now()): number | undefined {
+  const header = hint.retryAfter?.trim();
+  let delay = 0;
+  if (header && /^\d+(?:\.\d+)?$/.test(header)) delay = Number(header) * 1000;
+  else if (header && /^[a-z]{3},/i.test(header)) delay = Date.parse(header) - now;
+  const text = hint.errorMessage ?? '';
+  const ms = /retry-after-ms\s*[:=]\s*(\d+(?:\.\d+)?)/i.exec(text);
+  const retry = /(?:retry-after\s*[:=]\s*|(?:retry|try again) (?:in|after) )(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|seconds?|m|minutes?)?\b/i.exec(text);
+  const unit = retry?.[2]?.toLowerCase();
+  const scale = unit === 'ms' || unit?.startsWith('millisecond') ? 1 : unit?.startsWith('m') ? 60_000 : 1000;
+  let longest = 0;
+  for (const value of [delay, hint.delayMs, hint.retryAfterMs, Number(ms?.[1]), Number(retry?.[1]) * scale]) {
+    if (value !== undefined && Number.isFinite(value) && value > longest) longest = value;
+  }
+  return longest > 0 ? Math.ceil(longest) : undefined;
+}
+
+type Choose = (models: string[]) => string;
+export type LimitDecision = { next?: string; kind?: LimitKind; reason: string };
+const reasons: Record<LimitKind, string> = {
+  quota: 'Modelin kullanım kotası doldu.',
+  refused: 'Sağlayıcı bu modeli kabul etmedi.',
+  busy: 'Sağlayıcı meşgul veya erişilemiyor.',
+};
+
+/** One instance per swarm. Only OMP retries a request on the same model. */
+export class Limits {
+  private readonly pauses = new Map<string, { until: number; next: number; spacing: number }>();
+  private readonly spent = new Map<string, { until: number; kind: LimitKind }>();
+
+  constructor(private readonly now: () => number = Date.now) {}
+
+  observeRetry(provider: string, event: RetryHint): void {
+    if (!isThrottled(event.errorMessage ?? '')) return;
+    const ms = retryAfterMs(event, this.now());
+    if (ms) this.hold(provider, ms);
+  }
+
+  hold(provider: string, ms: number): void {
+    const until = this.now() + ms;
+    if (!(ms > 0) || !Number.isFinite(until) || until <= (this.pauses.get(provider)?.until ?? 0)) return;
+    this.pauses.set(provider, { until, next: until, spacing: Math.min(1000, Math.ceil(ms / 2)) });
+  }
+
+  /** Reserve once per pause; a longer hold announced while asleep can move the slot later. */
+  async wait(provider: string, since: number, signal: AbortSignal | undefined, onWait: (ms: number) => void): Promise<void> {
+    let slot = since;
+    for (;;) {
+      signal?.throwIfAborted();
+      const now = this.now();
+      const pause = this.pauses.get(provider);
+      if (pause && now < pause.until && slot <= pause.until) {
+        slot = pause.next;
+        pause.next += pause.spacing;
+      }
+      const ms = slot - now;
+      if (ms <= 0) return;
+      onWait(ms);
+      await sleep(Math.min(ms, 2_147_483_647), undefined, { signal });
+    }
+  }
+
+  exhaust(model: string, kind: LimitKind): void {
+    const until = this.now() + (kind === 'busy' ? 5 : 30) * 60_000;
+    if (until > (this.spent.get(model)?.until ?? 0)) this.spent.set(model, { until, kind });
+  }
+
+  exhausted(model: string): LimitKind | undefined {
+    const entry = this.spent.get(model);
+    return entry && entry.until > this.now() ? entry.kind : undefined;
+  }
+
+  isExhausted(model: string): boolean {
+    return this.exhausted(model) !== undefined;
+  }
+
+  fallback(current: string, models: readonly string[] | undefined, available: (id: string) => boolean, choose?: Choose): string | undefined {
+    if (!models) return;
+    const usable = (id: string) => id !== current && !this.isExhausted(id) && available(id);
+    if (!choose) return models.find(usable);
+    const options = models.filter(usable);
+    if (options.length < 2) return options[0];
+    const selected = choose(options);
+    return options.includes(selected) ? selected : undefined;
+  }
+
+  /** After SDK retries settle, choose a worker-local fallback or return a safe pause reason. */
+  recover(current: string, models: readonly string[] | undefined, available: (id: string) => boolean, errorMessage: string, choose?: Choose): LimitDecision {
+    const failure = limitKind(errorMessage);
+    if (!failure) return { reason: 'İşçi hatayla karşılaştı. Ayrıntılar yerel ajan geçmişinde.' };
+    this.exhaust(current, failure);
+    const kind = this.exhausted(current) ?? failure;
+    return { kind, reason: reasons[kind], next: this.fallback(current, models, available, choose) };
+  }
+}
