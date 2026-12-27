@@ -258,6 +258,30 @@ test('a task boundary excludes stale blockers, chatter, handoff mentions and nar
   expect(board.posts[0].body).toBe('Previous delivery');
 });
 
+test('completion cannot mark a parked reassignment done using the previous delivery', () => {
+  const board = team('dev');
+  board.post('coordinator', '@dev Inspect', undefined, 'brief');
+  board.post('dev', 'Inspected', 'done');
+  board.post('coordinator', '@dev Implement');
+  board.record({ type: 'complete' });
+  const { view } = buildOverview(board);
+  expect(view.workstreams[0]).toMatchObject({
+    state: 'queued', title: 'Implement', refs: [{ member: 'dev' }, { seq: 3 }],
+  });
+  expect(view.running_summary).toContain('0/1 done');
+});
+
+test('attention points to a stage-bearing explanation rather than subsequent chatter', () => {
+  const board = team('dev');
+  for (const stage of ['blocked', 'failed', 'review'] as const) {
+    const { post } = board.post('dev', `Evidence for ${stage}\nPrivate remainder`, stage);
+    board.post('dev', 'Thanks for the note.');
+    const attention = buildOverview(board).view.attention[0];
+    expect(attention.why).toBe(`Evidence for ${stage}`);
+    expect(attention.refs[1]).toEqual({ seq: post.id });
+  }
+});
+
 test('reminders preserve reports; closing a follow-up requires the exact original delivery citation', () => {
   for (const accepted of [true, false]) {
     const board = team('chain', 'qa');
@@ -290,6 +314,26 @@ test('reminders preserve reports; closing a follow-up requires the exact origina
 
 const png = Buffer.from('89504e470d0a1a0a', 'hex');
 const shot = (path: string) => `Screenshot: ${path} | caption`;
+
+test('reel requires current assignment before the shot; later assignment never makes an earlier shot public', () => {
+  const root = temp();
+  const before = join(root, 'before.png');
+  const after = join(root, 'after.png');
+  writeFileSync(before, png);
+  writeFileSync(after, png);
+  const board = team('ui', 'qa');
+  board.post('coordinator', '@ui Previous', undefined, 'brief');
+  board.record({ type: 'dispatch', state: 'pending', goal: 'Next' });
+  board.post('coordinator', '@qa Next; ask @ui if needed', undefined, 'brief');
+  board.post('ui', shot(before));
+  const frames = () => buildOverview(board, { imageRoots: [root] }).view.reel.frames;
+  expect(frames()).toEqual([]);
+  board.post('coordinator', '@ui First view');
+  expect(frames()).toEqual([]);
+  board.post('ui', shot(after));
+  board.post('coordinator', '@ui Another view');
+  expect(frames()).toEqual([{ path: after, seq: 5, caption: 'caption' }]);
+});
 
 test('the reel accepts only structured current worker lines and the latest 24 distinct valid images', () => {
   const root = temp();

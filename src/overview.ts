@@ -71,19 +71,29 @@ function excerpt(text: string, max: number) {
   return clip(line ?? "", max);
 }
 
-type Progress = { assignment?: Post; latest?: Post; report?: Post; delivery?: Post };
+type Progress = {
+  firstAssignment?: number;
+  assignment?: Post;
+  latest?: Post;
+  report?: Post;
+  delivery?: { assignment?: Post; post: Post };
+};
 
 function coordinatorProgress(post: Post, name: string, previous: Progress | undefined, completed: boolean): Progress {
-  if (post.brief || !previous) return { assignment: post };
+  const firstAssignment = previous?.firstAssignment ?? post.id;
+  if (post.brief || !previous) return { firstAssignment, assignment: post };
   // Broadcasts and incidental mentions wake workers without reassigning them.
   if (/^@([\w-]+)/.exec(post.body)?.[1].toLowerCase() !== name) return previous;
-  if (!completed) return post.to.length === 1 ? { assignment: post } : previous;
 
-  // At close, a blocked follow-up can be handed back by citing the owner's original delivery.
+  // A closing citation can accept an earlier delivery, but not somebody else's report.
   const { delivery, report } = previous;
-  if (report?.stage === "blocked" && delivery && post.body.match(/#\d+/g)?.includes(`#${delivery.id}`))
-    return { assignment: previous.assignment, latest: delivery, report: delivery };
-  return previous;
+  if (completed && report?.stage === "blocked" && delivery) {
+    const citations = post.body.match(/#\d+/g);
+    if (citations?.includes(`#${delivery.post.id}`))
+      return { firstAssignment, assignment: delivery.assignment, latest: delivery.post, report: delivery.post, delivery };
+    if (citations) return previous;
+  }
+  return post.to.length === 1 ? { firstAssignment, assignment: post, delivery } : previous;
 }
 
 // Replay public assignments rather than trusting a retained stage or private wake.
@@ -101,7 +111,7 @@ function currentProgress(board: Board) {
       const progress = facts.get(post.author) ?? {};
       progress.latest = post;
       if (post.stage) progress.report = post;
-      if (post.stage === "done") progress.delivery = post;
+      if (post.stage === "done") progress.delivery = { assignment: progress.assignment, post };
       facts.set(post.author, progress);
     }
   }
@@ -204,11 +214,14 @@ function workstream(m: Member, title: string, staleBefore: number, turkish: bool
   const state = stateOf(m, report);
   const last = latest ?? assignment;
   const stale = (state === "active" || state === "queued") && Math.max(m.started, last?.time ?? 0) <= staleBefore;
+  const actionable = state === "blocked" || state === "review" || state === "failed";
+  const evidence = actionable ? report : latest;
   const refs: Ref[] = [{ member: m.name }];
-  if (last) refs.push({ seq: last.id });
-  if (report && report !== last) refs.push({ seq: report.id });
+  const source = evidence ?? assignment;
+  if (source) refs.push({ seq: source.id });
+  if (report && report !== source) refs.push({ seq: report.id });
   const note = m.state === "paused" ? (turkish ? "Duraklatıldı" : "Paused")
-    : excerpt(latest?.body ?? "", 140) || (turkish ? tr[state] : state);
+    : excerpt(evidence?.body ?? "", 140) || (turkish ? tr[state] : state);
   return {
     id: `ws-${digest(m.name)}`, owners: [m.name], state, stale, title, note, refs,
     short: { title: clip(title, 48), line: clip(note, 64) },
@@ -257,7 +270,7 @@ export function buildOverview(board: Board, options: Options = {}): Overview {
   };
   if (options.imageRoots?.length) {
     // Keep the newest contiguous suffix under the pane's UTF-8 budget.
-    const frames = screenshots(board, options.imageRoots);
+    const frames = screenshots(board, options.imageRoots, progress.facts);
     let bytes = Buffer.byteLength(JSON.stringify(view));
     for (let i = frames.length - 1; i >= 0; i--) {
       bytes += Buffer.byteLength(JSON.stringify(frames[i])) + (view.reel.frames.length ? 1 : 0);
@@ -334,12 +347,13 @@ export function readFrame(path: string, root: string) {
   });
 }
 
-function screenshots(board: Board, roots: readonly string[]) {
+function screenshots(board: Board, roots: readonly string[], facts: Map<string, Progress>) {
   const frames = new Map<string, Frame>();
   for (let i = board.posts.length - 1; i >= 0 && frames.size < 24; i--) {
     const post = board.posts[i];
     if (post.id <= board.taskAfter) break;
     if (!board.members.has(post.author) || post.author === "coordinator" || observer(post.author)) continue;
+    if (board.taskAfter && post.id <= (facts.get(post.author)?.firstAssignment ?? Infinity)) continue;
     for (const line of post.body.split(/\r?\n/).reverse()) {
       const match = /^\s*Screenshot:\s*([^|]+)\|\s*(.+)$/.exec(line);
       if (!match) continue;
