@@ -25,6 +25,15 @@ test("mentions ignore code, quotations, addresses and repeated spelling variants
   expect(mentions("```ts\n@old\n```\nşule@example.org @new")).toEqual(["new"]);
 });
 
+test("only matching backtick runs close a code span before a real notification", () => {
+  const board = team(member("ui"), member("api"));
+  const { post } = board.post("coordinator", "Example ``@all`` but notify @ui");
+  expect(post.to).toEqual(["ui"]);
+  expect(mentions("``@one ` @two ``` @three`` @real")).toEqual(["real"]);
+  expect(mentions("````\n```\n@hidden\n```\n```` @visible")).toEqual(["visible"]);
+  expect(mentions("`` unmatched @visible `")).toEqual(["visible"]);
+});
+
 test("overlapping direct, group and broadcast calls exclude the author and retired workers", () => {
   const first = member("fix-1", { group: "fix" });
   const board = team(first, member("fix-2", { group: "fix" }), member("docs"));
@@ -239,6 +248,24 @@ test("malformed custom records cannot inject members, posts or local history", (
   expect(board.roster.map(m => m.name)).toEqual(["dev"]);
   expect(board.context("dev")).toEqual([]);
   expect(board.post("dev", "first valid post").post.id).toBe(1);
+});
+
+test("replay cannot acknowledge future mentions through a cursor or delivered IDs", () => {
+  for (const bad of [{ cursor: 5 }, { delivered: [2] }, { delivered: [0] }, { delivered: [1.5] }]) {
+    const board = fromBranch([
+      entry({ type: "start", title: "review", goal: "inspect" }),
+      entry({ type: "member", member: member("coordinator") }),
+      entry({ type: "post", post: { id: 1, time: 1, author: "coordinator", to: ["dev"], body: "@dev first" } }),
+      entry({ type: "member", member: member("dev", { cursor: 1 }) }),
+      entry({ type: "member", member: member("dev", bad) }),
+    ]);
+    const dev = board.members.get("dev")!;
+    board.post("coordinator", "@dev second");
+    const unread = board.read(dev);
+    expect(unread).toContain("second");
+    expect(unread).not.toContain("first");
+    expect(board.read(dev)).toBe("No new posts.");
+  }
 });
 
 test("range and direct delivery gaps survive a journal round trip", () => {

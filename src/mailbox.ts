@@ -5,6 +5,8 @@ export type Mail =
   | { kind: 'private'; text: string }
   | { kind: 'wake'; text: string };
 
+type Failure = { error: unknown };
+
 type Hooks = {
   /** Consult the live member cursor, delivered IDs and board.shown, including after queueing. */
   seen?: (post: Post) => boolean;
@@ -18,8 +20,8 @@ type Hooks = {
 export class Mailbox {
   private readonly queue: Mail[] = [];
   private readonly ids = new Set<number>();
-  private batch?: { promise: Promise<void>; resolve(): void };
-  private failure?: { error: unknown };
+  private batch?: { promise: Promise<Failure | undefined>; resolve(failure?: Failure): void };
+  private failure?: Failure;
   private sending?: Promise<void>;
   private inline = false;
   private closed = false;
@@ -43,7 +45,8 @@ export class Mailbox {
     }
     this.queue.push(mail);
     if (!this.batch) {
-      this.batch = Promise.withResolvers<void>();
+      this.failure = undefined;
+      this.batch = Promise.withResolvers<Failure | undefined>();
       void this.drain();
     } else if (this.inline && this.aside && !this.sending && this.queue.length === 1 && mail.kind === 'public') {
       // Give a synchronous park/read in the same tool call priority over sending an aside.
@@ -56,11 +59,11 @@ export class Mailbox {
   }
 
   async idle(): Promise<void> {
-    while (this.batch) await this.batch.promise;
-    if (this.failure) {
-      const { error } = this.failure;
-      this.failure = undefined;
-      throw error;
+    // All joiners get the same outcome, even if one clears the retained failure first.
+    const failure = await (this.batch?.promise ?? this.failure);
+    if (failure) {
+      if (this.failure === failure) this.failure = undefined;
+      throw failure.error;
     }
   }
 
@@ -82,7 +85,7 @@ export class Mailbox {
       // An accepted aside owns the head until its receipt arrives, even across park or turn end.
       if (this.sending) await this.sending;
     }
-    this.batch!.resolve();
+    this.batch!.resolve(this.failure);
     this.batch = undefined;
   }
 

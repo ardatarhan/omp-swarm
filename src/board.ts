@@ -1,5 +1,5 @@
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { UserMessage } from "@oh-my-pi/pi-ai";
+import { type Compaction, summaryMessage } from "./context.ts";
 
 export const stages = ["working", "review", "waiting", "blocked", "failed", "done"] as const;
 export type Stage = (typeof stages)[number];
@@ -48,7 +48,6 @@ export type SwarmPlan = {
   threads: { id: string; title: string; goal: string; tasks: string[] }[];
 };
 export type Narration = { running_summary: string; as_of_seq: number };
-export type Compaction = { summary: string; from: number; at: number; time: number };
 export type BoardEvent =
   | { type: "start"; goal: string; title: string; id?: string }
   | { type: "plan"; plan: SwarmPlan }
@@ -67,7 +66,8 @@ export function observer(name: string) {
 
 export function mentions(body: string): string[] {
   const plain = body.replace(/^[ \t]*>.*$/gm, "")
-    .replace(/```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`|"[^"\n]*"|(?<!\w)'[^'\n]*'(?!\w)|“[^”\n]*”|‘[^’\n]*’/g, "");
+    // Code spans close only on a complete backtick run of the same length.
+    .replace(/(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|~~~[\s\S]*?~~~|"[^"\n]*"|(?<!\w)'[^'\n]*'(?!\w)|“[^”\n]*”|‘[^’\n]*’/g, "");
   const names = new Set<string>();
   for (const match of plain.matchAll(/(?<![\p{L}\p{N}_./+!-])@([a-z][\w-]*)/giu)) names.add(match[1].toLowerCase());
   return [...names];
@@ -75,11 +75,6 @@ export function mentions(body: string): string[] {
 
 export function formatPost(post: Post) {
   return `#${post.id} ${post.author}${post.stage ? ` (${post.stage})` : ""}: ${post.body}`;
-}
-
-function summaryMessage({ summary, time }: Compaction): UserMessage {
-  const text = `The conversation history before this point was compacted into the following summary:\n\n<summary>\n${summary}\n</summary>\n\nThe messages below are newer. Where they differ from the summary, they are right.`;
-  return { role: "user", content: [{ type: "text", text }], timestamp: time };
 }
 
 export class Board {

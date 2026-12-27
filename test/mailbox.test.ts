@@ -192,6 +192,40 @@ test('without a local error handler idle surfaces the failure only after drainin
   await box.close();
 });
 
+test('concurrent idle waiters share a failure without poisoning the next drain', async () => {
+  const failure = new Error('first turn failed');
+  const turns: string[] = [];
+  const box = new Mailbox(async mail => {
+    turns.push(mail.kind);
+    if (mail.kind === 'private') throw failure;
+  });
+  box.push({ kind: 'private', text: 'secret' });
+  const outcomes = await Promise.allSettled([box.idle(), box.idle()]);
+  expect(outcomes).toEqual([
+    { status: 'rejected', reason: failure },
+    { status: 'rejected', reason: failure },
+  ]);
+  box.push(assignment);
+  await box.idle();
+  expect(turns).toEqual(['private', 'public']);
+});
+
+test('close and idle both observe a running turn failure', async () => {
+  const failure = new Error('stop interrupted the turn');
+  const stop = gate();
+  const box = new Mailbox(async () => {
+    await stop.wait;
+    throw failure;
+  });
+  box.push(assignment);
+  const outcomes = Promise.allSettled([box.idle(), box.close()]);
+  stop.open();
+  expect(await outcomes).toEqual([
+    { status: 'rejected', reason: failure },
+    { status: 'rejected', reason: failure },
+  ]);
+});
+
 test('close cuts off pending and future turns but joins the running turn and aside', async () => {
   const events: string[] = [];
   const sending = gate(), finish = gate(), settle = gate();

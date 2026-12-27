@@ -10,9 +10,14 @@ function replayable(event: BoardEvent, nextPost: number): boolean {
       return typeof event.goal === "string" && typeof event.title === "string";
     case "title":
       return typeof event.title === "string";
-    case "member":
-      return typeof event.member?.name === "string" && Number.isSafeInteger(event.member.cursor) &&
-        event.member.cursor >= 0 && (!event.member.delivered || Array.isArray(event.member.delivered));
+    case "member": {
+      const member = event.member;
+      if (typeof member?.name !== "string") return false;
+      const { cursor, delivered } = member;
+      return Number.isSafeInteger(cursor) && cursor >= 0 && cursor < nextPost &&
+        (delivered === undefined || (Array.isArray(delivered) &&
+          delivered.every(id => Number.isSafeInteger(id) && id > cursor && id < nextPost)));
+    }
     case "post":
       return event.post?.id === nextPost && typeof event.post.author === "string" &&
         typeof event.post.body === "string" && Array.isArray(event.post.to);
