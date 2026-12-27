@@ -1,5 +1,5 @@
 import type { ZodLikeSchema } from '@oh-my-pi/omptype/zod';
-import type { ExtensionAPI, ToolDefinition } from '@oh-my-pi/pi-coding-agent';
+import type { CustomTool, ExtensionAPI, ToolDefinition } from '@oh-my-pi/pi-coding-agent';
 import { formatPost, stages } from './board.ts';
 import { checkpointAnchor, type Anchor } from './context.ts';
 import type { Swarm } from './swarm.ts';
@@ -59,36 +59,36 @@ function postFields(z: Zod) {
 const readDescription = 'Read unread board posts. Use after (exclusive) for history or latest for the tail.';
 const postDescription = 'Post public Markdown with your work status. Mention @member, @group or @all to wake recipients.';
 
-function toolFor(role: Role | 'coordinator') {
-  return function tool<Args extends Record<string, unknown>>(
-    name: string, description: string, parameters: ZodLikeSchema<Args>,
-    run: (name: string, args: Args, signal?: AbortSignal) => string | Promise<string>,
-    checkpoint?: (args: Args) => Anchor | undefined,
-  ): ToolDefinition {
-    return {
-      name, label: 'Swarm', description, parameters, loadMode: 'essential',
-      ...(role === 'coordinator' && { defaultInactive: true }),
-      approval: name === 'swarm' ? 'exec' : name === 'swarm_wait' || name.startsWith('read_') ? 'read' : 'write',
-      async execute(_id, args, signal, _update, ctx) {
-        signal?.throwIfAborted();
-        if (role === 'coordinator' && ctx.agent.kind !== 'main') throw new Error(`${name} requires the main agent.`);
-        const parsed = parameters.safeParse(args);
-        if (!parsed.success) {
-          const issue = parsed.error.issues[0];
-          const field = issue.path.map(String).join('.') || 'arguments';
-          throw new Error(`${name}: ${field} ${issue.message.split(' (was ')[0]}`);
-        }
-        const anchor = checkpoint?.(parsed.data);
-        const text = await run(name, parsed.data, signal);
-        return { content: [{ type: 'text', text }], details: anchor ? { anchor } : undefined };
-      },
-    };
-  };
+function parse<Args>(name: string, parameters: ZodLikeSchema<Args>, args: unknown): Args {
+  const parsed = parameters.safeParse(args);
+  if (parsed.success) return parsed.data;
+  const issue = parsed.error.issues[0];
+  const field = issue.path.map(String).join('.') || 'arguments';
+  throw new Error(`${name}: ${field} ${issue.message.split(' (was ')[0]}`);
+}
+
+function approval(name: string): 'exec' | 'read' | 'write' {
+  if (name === 'swarm') return 'exec';
+  return name === 'swarm_wait' || name.startsWith('read_') ? 'read' : 'write';
 }
 
 export function coordinatorTools(pi: ExtensionAPI, get: () => Swarm): ToolDefinition[] {
   const z = pi.zod;
-  const tool = toolFor('coordinator');
+  function tool<Args>(
+    name: string, description: string, parameters: ZodLikeSchema<Args>,
+    run: (args: Args, signal?: AbortSignal) => string | Promise<string>,
+  ): ToolDefinition {
+    return {
+      name, label: 'Swarm', description, parameters, loadMode: 'essential', defaultInactive: true,
+      approval: approval(name),
+      async execute(_id, args, signal, _update, ctx) {
+        signal?.throwIfAborted();
+        if (ctx.agent.kind !== 'main') throw new Error(`${name} requires the main agent.`);
+        const text = await run(parse(name, parameters, args), signal);
+        return { content: [{ type: 'text', text }] };
+      },
+    };
+  }
   function current() {
     const swarm = get();
     if (!swarm.active) throw new Error('No active swarm. Start one with /swarm.');
@@ -96,50 +96,65 @@ export function coordinatorTools(pi: ExtensionAPI, get: () => Swarm): ToolDefini
   }
   return [
     tool('swarm', 'Manage the active team. Add workers, plan outcome groups, inspect status or models, change an idle model, kill a member, or finish verified work.',
-      management(z), (_, command, signal) => current().manage(command, signal)),
-    tool('read_board', readDescription, readParams(z), (_, { after, limit, latest }) => {
+      management(z), (command, signal) => current().manage(command, signal)),
+    tool('read_board', readDescription, readParams(z), ({ after, limit, latest }) => {
       const { board } = current();
       const member = board.members.get('coordinator');
       if (!member) throw new Error('No coordinator on this board.');
       return board.read(member, after, limit, latest);
     }),
     tool('post_to_board', postDescription, z.object(postFields(z)).strict(),
-      (_, { message, status }) => formatPost(current().post('coordinator', message, status))),
+      ({ message, status }) => formatPost(current().post('coordinator', message, status))),
     tool('swarm_wait', 'Wait for worker activity or completion. Do not poll.', z.object({}).strict(),
-      (_name, _args, signal) => current().waitForWorkers(signal)),
+      (_, signal) => current().waitForWorkers(signal)),
   ];
 }
 
 export function workerTools(
   pi: ExtensionAPI, role: Role,
   invoke: (name: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<string>,
-): ToolDefinition[] {
+): CustomTool[] {
   const z = pi.zod;
-  const tool = toolFor(role);
+  function tool<Args extends Record<string, unknown>>(
+    name: string, description: string, parameters: ZodLikeSchema<Args>,
+    checkpoint?: (args: Args) => Anchor | undefined,
+  ): CustomTool {
+    return {
+      name, label: 'Swarm', description, parameters, loadMode: 'essential', approval: approval(name),
+      // SDK customTools receive the signal last, unlike extension-registered ToolDefinitions.
+      async execute(_id, args, _update, _ctx, signal) {
+        signal?.throwIfAborted();
+        const parsed = parse(name, parameters, args);
+        const anchor = checkpoint?.(parsed);
+        const text = await invoke(name, parsed, signal);
+        return { content: [{ type: 'text', text }], details: anchor ? { anchor } : undefined };
+      },
+    };
+  }
   const empty = z.object({}).strict();
-  const read = tool('read_board', readDescription, readParams(z), invoke);
-  const wait = tool('swarm_wait', 'End this turn and sleep until mentioned. Do not poll.', empty, invoke);
+  const read = tool('read_board', readDescription, readParams(z));
+  const wait = tool('swarm_wait', 'End this turn and sleep until mentioned. Do not poll.', empty);
   if (role === 'narrator') return [
     read,
-    tool('read_overview', 'Read the public plan and overview.', empty, invoke),
+    tool('read_overview', 'Read the public plan and overview.', empty),
     tool('publish_overview', 'Publish a short public summary for the latest board sequence.', z.object({
       running_summary: z.string().refine(value => /^.{1,240}$/u.test(value.trim()), 'one line of 1–240 characters'),
       as_of_seq: z.number().int().min(0),
-    }).strict(), invoke),
+    }).strict()),
     wait,
   ];
   if (role === 'monitor') return [
-    read, tool('post_to_board', postDescription, z.object(postFields(z)).strict(), invoke), wait,
+    read, tool('post_to_board', postDescription, z.object(postFields(z)).strict()), wait,
   ];
   const stage = checkpointParams(z);
   return [
     read,
     tool('post_to_board', `${postDescription} Include checkpoint to save a stage and wait:true to end this turn.`, z.object({
       ...postFields(z), checkpoint: stage.optional(), wait: z.boolean().optional(),
-    }).strict(), invoke, args => args.checkpoint && checkpointAnchor(args.checkpoint)),
+    }).strict(), args => args.checkpoint && checkpointAnchor(args.checkpoint)),
     wait,
     tool('checkpoint', 'Save a finished stage before older tool results are shortened. Pass only name to read, or no arguments to list.',
       stage.partial().refine(args => !args.summary || !!args.name, 'a checkpoint name when saving a summary'),
-      invoke, checkpointAnchor),
+      checkpointAnchor),
   ];
 }

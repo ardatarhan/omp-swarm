@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import * as zod from '@oh-my-pi/omptype/zod';
-import type { ExtensionAPI, ExtensionContext, ToolDefinition } from '@oh-my-pi/pi-coding-agent';
+import type { CustomTool, CustomToolContext, ExtensionAPI, ExtensionContext, ToolDefinition } from '@oh-my-pi/pi-coding-agent';
 import { Board } from '../src/board.ts';
 import { checkpoint } from '../src/context.ts';
 import type { Swarm } from '../src/swarm.ts';
@@ -10,17 +10,24 @@ const pi = { zod } as ExtensionAPI;
 const main = { agent: { kind: 'main' } } as ExtensionContext;
 const child = { agent: { kind: 'sub', depth: 0 } } as ExtensionContext;
 
-function call(tools: ToolDefinition[], name: string, args: Record<string, unknown>, ctx = child, signal?: AbortSignal) {
+function coordinatorCall(tools: ToolDefinition[], name: string, args: Record<string, unknown>, ctx = main, signal?: AbortSignal) {
   const tool = tools.find(t => t.name === name);
   if (!tool) throw new Error(`Missing tool: ${name}`);
   return tool.execute('test', args, signal, undefined, ctx);
+}
+
+function call(tools: CustomTool[], name: string, args: Record<string, unknown>, signal?: AbortSignal) {
+  const tool = tools.find(t => t.name === name);
+  if (!tool) throw new Error(`Missing tool: ${name}`);
+  const onUpdate = () => { throw new Error('unexpected streaming update'); };
+  return tool.execute('test', args, onUpdate, {} as CustomToolContext, signal);
 }
 
 test('a depth-zero child cannot touch the main session, even with an active tool handle', async () => {
   const tools = coordinatorTools(pi, () => { throw new Error('accessed the main session'); });
   for (const tool of tools) {
     const args = tool.name === 'swarm' ? { action: 'status' } : tool.name === 'post_to_board' ? { message: 'secret' } : {};
-    await expect(call(tools, tool.name, args)).rejects.toThrow(/main agent/i);
+    await expect(coordinatorCall(tools, tool.name, args, child)).rejects.toThrow(/main agent/i);
   }
 });
 
@@ -36,13 +43,13 @@ test('coordinator reads only its own unread page and publishes as itself, never 
     board, active: true, post: (...args) => board.post(...args).post,
   };
   const tools = coordinatorTools(pi, () => session as Swarm);
-  await expect(call(tools, 'post_to_board', { author: 'ui', message: 'forged' }, main)).rejects.toThrow(/author/);
-  const reply = await call(tools, 'post_to_board', { message: '@ui check', status: 'review' }, main);
+  await expect(coordinatorCall(tools, 'post_to_board', { author: 'ui', message: 'forged' })).rejects.toThrow(/author/);
+  const reply = await coordinatorCall(tools, 'post_to_board', { message: '@ui check', status: 'review' });
   expect(reply.content).toEqual([{ type: 'text', text: '#3 coordinator (review): @ui check' }]);
   expect(board.posts[2].to).toEqual(['ui']);
-  const first = await call(tools, 'read_board', { limit: 1 }, main);
+  const first = await coordinatorCall(tools, 'read_board', { limit: 1 });
   expect(first.content).toEqual([{ type: 'text', text: expect.stringContaining('first') }]);
-  const next = await call(tools, 'read_board', {}, main);
+  const next = await coordinatorCall(tools, 'read_board', {});
   expect(JSON.stringify(next.content)).toContain('second');
   expect(JSON.stringify(next.content)).not.toMatch(/first|@ui check/);
   expect(board.members.get('ui')?.cursor).toBe(0);
@@ -62,9 +69,9 @@ test('management rejects legacy or unbounded assignments and malformed nested pl
     { action: 'plan', plan: { ...plan, threads: Array(7).fill(thread) } },
     { action: 'plan', plan: { ...plan, threads: [{ ...thread, tasks: [] }] } },
     { action: 'plan', plan: { ...plan, tasks: { ui: ' ' } } },
-  ]) await expect(call(tools, 'swarm', args, main)).rejects.toThrow(/swarm/);
-  await call(tools, 'swarm', add, main);
-  await call(tools, 'swarm', { action: 'plan', plan }, main);
+  ]) await expect(coordinatorCall(tools, 'swarm', args)).rejects.toThrow(/swarm/);
+  await coordinatorCall(tools, 'swarm', add);
+  await coordinatorCall(tools, 'swarm', { action: 'plan', plan });
   expect(accepted).toEqual([add, { action: 'plan', plan }]);
 });
 
@@ -79,7 +86,7 @@ test('coordinator waits for a signal-driven worker change; cancellation interrup
       return promise;
     },
   };
-  const waiting = call(coordinatorTools(pi, () => session as Swarm), 'swarm_wait', {}, main, cancel.signal);
+  const waiting = coordinatorCall(coordinatorTools(pi, () => session as Swarm), 'swarm_wait', {}, main, cancel.signal);
   cancel.abort(new Error('switched branch'));
   await expect(waiting).rejects.toThrow('switched branch');
 });
@@ -147,5 +154,5 @@ test('failed validation or cancellation never publishes, parks or creates an anc
   await expect(call(tools, 'checkpoint', { summary: 'forgot the name' })).rejects.toThrow(/name/i);
   await expect(call(tools, 'post_to_board', { message: 'oops', wait: true, checkpoint: { name: 'x', summary: ' ' } })).rejects.toThrow(/summary/);
   await expect(call(tools, 'post_to_board', { message: 'oops', status: 'killed' })).rejects.toThrow(/status/);
-  await expect(call(tools, 'post_to_board', { message: 'late' }, child, AbortSignal.abort(new Error('closed')))).rejects.toThrow('closed');
+  await expect(call(tools, 'post_to_board', { message: 'late' }, AbortSignal.abort(new Error('closed')))).rejects.toThrow('closed');
 });
