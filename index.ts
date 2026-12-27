@@ -4,7 +4,9 @@ import { languageModes, resolveLanguage, t, type LanguageMode } from './src/lang
 import { loadSettings } from './src/config.ts';
 import { changeConfig, configError, showConfig } from './src/config-ui.ts';
 import { initializeProfile, setProfileLanguage } from './src/profile.ts';
-import { address, completions, parse, toolDelta } from './src/commands.ts';
+import { addresseeVerdict, address, completions, liveRecipients, parse, toolDelta } from './src/commands.ts';
+import { wrapAutocompleteProvider } from './src/composer.ts';
+import { resumeCommand } from './src/resume.ts';
 import { dispatchBlock, mountControls } from './src/controls.ts';
 import { Dashboard, openBrowser } from './src/dashboard.ts';
 import { openDiff } from './src/diff.ts';
@@ -26,12 +28,26 @@ export default function activate(pi: ExtensionAPI) {
   let closing = Promise.resolve();
   let owned: string[] = [];
   let changing = Promise.resolve();
+  let wired = false;
   const profile = getAgentDir();
   let languageMode: LanguageMode = 'en';
   const language = () => current?.board.language ?? resolveLanguage(languageMode, '');
   function applyLanguage(mode: LanguageMode) {
     languageMode = mode;
     current?.setLanguage(mode);
+  }
+
+  /** Live member names for the composer, only while a team can receive private turns. */
+  function liveNames(): string[] | undefined {
+    if (!current?.active) return;
+    const names = liveRecipients(current.board.members.values());
+    return names.length ? names : undefined;
+  }
+
+  function wireComposer(ctx: ExtensionContext) {
+    if (wired) return;
+    wired = true;
+    ctx.ui?.addAutocompleteProvider?.(base => wrapAutocompleteProvider(base, liveNames));
   }
 
   const tools = coordinatorTools(pi, () => {
@@ -144,7 +160,10 @@ export default function activate(pi: ExtensionAPI) {
     if (url && current === swarm) ctx.ui.notify(url, 'info');
   }
 
-  pi.on('session_start', (_e, ctx) => bind(ctx));
+  pi.on('session_start', (_e, ctx) => {
+    wireComposer(ctx);
+    return bind(ctx);
+  });
   pi.on('agent_view_changed', (event, ctx) => {
     if (ctx.agent.kind === 'main') childView = event.agentId !== undefined;
   });
@@ -163,7 +182,7 @@ export default function activate(pi: ExtensionAPI) {
   });
 
   pi.registerCommand('swarm', {
-    description: 'Swarm · <goal> · board · agents · diff · web · web stop · config [edit|reset] · lang tr|en|auto · stop',
+    description: 'Swarm · <goal> · board · agents · diff · resume [name] · web · web stop · config [edit|reset] · lang tr|en|auto · stop',
     getArgumentCompletions: completions,
     async handler(args, ctx) {
       if (ctx.agent.kind !== 'main') return;
@@ -208,6 +227,8 @@ export default function activate(pi: ExtensionAPI) {
       let swarm = current;
       if (!swarm) return;
       switch (request.action) {
+        case 'resume':
+          return resumeCommand(ctx, swarm, request.name, lang);
         case 'board': case 'agents':
           if (!swarm.board.goal) return ctx.ui.notify(t(lang, 'Kayıtlı ekip yok. /swarm <görev>', 'No saved team. /swarm <goal>'), 'info');
           return showBoard(ctx, swarm, request.action === 'agents' ? 'agents' : undefined);
@@ -264,20 +285,7 @@ export default function activate(pi: ExtensionAPI) {
     },
   });
 
-  pi.on('input', (event, ctx) => {
-    if (ctx.agent.kind !== 'main' || !current?.active || event.source === 'extension') return;
-    const to = address(event.text);
-    if (!to || !current.board.members.has(to.name)) {
-      if (!event.text.startsWith('/')) current.userInput();
-      return;
-    }
-    const lang = current.board.language;
-    if (event.images?.length) ctx.ui.notify(t(lang, 'Özel mesajda yalnızca metin gönderilebilir.', 'Private messages support text only.'), 'warning');
-    else if (current.direct(to.name, to.text)) ctx.ui.notify(t(lang,
-      `@${to.name} için özel ileti sıraya alındı.`, `Private message queued for @${to.name}.`), 'info');
-    else ctx.ui.notify(t(lang, `@${to.name} bu mesajı alamıyor.`, `@${to.name} cannot receive this message.`), 'warning');
-    return { handled: true };
-  });
+  pi.on('input', (event, ctx) => inputHook(current, event, ctx));
 
   pi.on('agent_start', (_event, ctx) => {
     if (ctx.agent.kind === 'main') current?.coordinatorTurn(true);
@@ -309,4 +317,45 @@ export default function activate(pi: ExtensionAPI) {
     current.coordinatorTurn(false);
     if (current.board.completed && owned.length) await setTools(false);
   });
+}
+
+/**
+ * The real input hook body, exported so tests drive it against a live team.
+ * Returns `{ handled: true }` when the submission was consumed by the swarm.
+ */
+export function inputHook(current: Swarm | undefined, event: { text: string; source?: string; images?: unknown[] }, ctx: {
+  agent: { kind: string };
+  cwd: string;
+  ui: { notify(text: string, level?: string): void; setEditorText(text: string): void };
+}): { handled: true } | undefined {
+  const swarm = current;
+  if (ctx.agent.kind !== 'main' || !swarm?.active || event.source === 'extension') return;
+  const to = address(event.text);
+  if (!to) {
+    if (!event.text.startsWith('/')) swarm.userInput();
+    return;
+  }
+  const lang = swarm.board.language;
+  const status = addresseeVerdict(to.name, swarm.board.members.values(), ctx.cwd);
+  if (status.kind === 'retired' || status.kind === 'typo' || status.kind === 'ambiguous') {
+    const who = status.kind === 'retired'
+      ? t(lang, `@${to.name} emekli edildi; mesaj gönderilmedi.`, `@${to.name} is retired; message not sent.`)
+      : status.kind === 'typo'
+        ? t(lang, `@${to.name} bilinmiyor; @${status.suggestion} mi demek istediniz? Mesaj gönderilmedi.`, `@${to.name} is unknown; did you mean @${status.suggestion}? Message not sent.`)
+        : t(lang, `@${to.name} belirsiz: ${status.candidates.map(name => `@${name}`).join(', ')}. Mesaj gönderilmedi.`, `@${to.name} is ambiguous: ${status.candidates.map(name => `@${name}`).join(', ')}. Message not sent.`);
+    ctx.ui.notify(who, 'warning');
+    // The host trims the text it captured before this hook runs, so `event.text` cannot carry
+    // leading/trailing whitespace, and already-submitted attachments are dropped for good.
+    ctx.ui.setEditorText(event.text);
+    return { handled: true };
+  }
+  if (!swarm.board.members.has(to.name)) {
+    if (!event.text.startsWith('/')) swarm.userInput();
+    return;
+  }
+  if (event.images?.length) ctx.ui.notify(t(lang, 'Özel mesajda yalnızca metin gönderilebilir.', 'Private messages support text only.'), 'warning');
+  else if (swarm.direct(to.name, to.text)) ctx.ui.notify(t(lang,
+    `@${to.name} için özel ileti sıraya alındı.`, `Private message queued for @${to.name}.`), 'info');
+  else ctx.ui.notify(t(lang, `@${to.name} bu mesajı alamıyor.`, `@${to.name} cannot receive this message.`), 'warning');
+  return { handled: true };
 }

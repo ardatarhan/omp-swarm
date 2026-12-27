@@ -58,10 +58,19 @@ function snapshot(source: Source, frameUrl: (path: string, seq: number) => strin
   const frames = view.reel.frames.map(({ path, caption, seq }) => ({
     url: frameUrl(path, seq), caption: publicText(caption), seq,
   }));
-  const members = board.roster.map(({ name, state, group }) => {
+  const members = board.roster.map(({ name, state, group, tokens, limit, interrupted: interruptedMember }) => {
     const current = view.workstreams.find(w => w.owners.includes(name))?.state;
     const stage = current === 'active' ? 'working' : !current || current === 'queued' ? 'waiting' : current;
-    return { name: publicText(name), state, stage, group: group && publicText(group), observer: observer(name) };
+    const remaining = limit?.until !== undefined ? limit.until - Date.now() : undefined;
+    return {
+      name: publicText(name), state, stage, group: group && publicText(group), observer: observer(name),
+      interrupted: !board.done && !board.completed && !observer(name) && name !== 'coordinator' && interruptedMember === true,
+      // Never expose raw member.activity or limit fields from private turns; only sanitized token totals and cooldowns.
+      tokens: tokens && Object.keys(tokens).length ? Object.fromEntries(Object.entries(tokens).map(([k, v]) => [publicText(k), v])) : undefined,
+      limit: limit && (remaining === undefined || remaining > 0)
+        ? { kind: limit.kind, model: publicText(limit.model), remainingSeconds: remaining !== undefined ? Math.ceil(remaining / 1000) : undefined }
+        : undefined,
+    };
   });
   const posts: (PublicPost & Pick<Post, 'brief' | 'final'>)[] = publicPosts(board);
   const links = new Map<string, { from: string; to: string; count: number }>();

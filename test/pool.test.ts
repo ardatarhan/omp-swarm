@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { __saveDirsForTests, setAgentDir } from '@oh-my-pi/pi-utils/dirs';
@@ -10,6 +10,9 @@ import { SessionManager, Settings, type AgentSessionEvent, type CustomTool } fro
 import { Board, type Member } from '../src/board.ts';
 import { restrictedTools, type openWorker, type Worker, type WorkerOptions } from '../src/host.ts';
 import { WorkerPool } from '../src/pool.ts';
+import { limitStatusText, reportedTokensText } from '../src/overview.ts';
+import { limitReasons } from '../src/limits.ts';
+import type { Limits } from '../src/limits.ts';
 import { Swarm } from '../src/swarm.ts';
 
 let restoreProfile: () => void;
@@ -819,4 +822,568 @@ test('observers never inherit workspace tools, paths in the reel, skills or code
   expect(opts.customTools?.map(tool => tool.name)).not.toContain('codemode');
   expect(t.pool.grantedTools(m.name)).toEqual(['read_board', 'read_overview', 'publish_overview', 'swarm_wait']);
   await t.pool.close();
+});
+
+test('private turns never publish quota or busy limit records to board, journal or web-facing fields', async () => {
+  let limits!: Limits;
+  const t = team(async r => {
+    if (r.text?.includes('direct-wait')) {
+      limits.hold('p', 60);
+      await r.beforeModel(false);
+      return;
+    }
+    if (r.text?.includes('direct-fail')) throw new Error('billing quota exhausted');
+  });
+  limits = (t.pool as unknown as { limits: Limits }).limits;
+  const m = t.add('priv', { model: 'p/one' });
+  try {
+    const journalSaves: unknown[] = [];
+    const save = t.board.save.bind(t.board);
+    t.board.save = event => { journalSaves.push(event); save(event); };
+    t.pool.send(m, { kind: 'private', text: 'direct-wait' });
+    await t.pool.idle('priv');
+    expect(m.limit).toBeUndefined();
+    t.pool.send(m, { kind: 'private', text: 'direct-fail' });
+    await t.pool.idle('priv').catch(() => {});
+    expect(m.limit).toBeUndefined();
+    expect(JSON.stringify(journalSaves)).not.toMatch(/"limit":\{/);
+  } finally {
+    await t.pool.close();
+  }
+});
+
+test('reportUsage updates memory and refreshes live views without per-reply journal writes, then persists on turn end', async () => {
+  const gate = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const t = team(async r => { if (r.text?.includes('hold-tok')) { entered.resolve(); await gate.promise; } });
+  const m = t.add('tok', { model: 'p/one' });
+  let memberSaves = 0;
+  const persistedTokens: unknown[] = [];
+  const save = t.board.save.bind(t.board);
+  t.board.save = event => {
+    if (event.type === 'member') {
+      memberSaves++;
+      if ((event.member as { tokens?: unknown }).tokens) persistedTokens.push((event.member as { tokens?: unknown }).tokens);
+    }
+    save(event);
+  };
+  try {
+    t.send(m, 'hold-tok');
+    await entered.promise;
+    const beforeUsage = memberSaves;
+    t.options.get('tok')!.onUsage!({
+      input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    }, false);
+    expect(m.tokens).toEqual({ 'p/one': 15 });
+    expect(memberSaves).toBe(beforeUsage);
+    gate.resolve();
+    await t.pool.idle('tok');
+    expect(persistedTokens).toContainEqual({ 'p/one': 15 });
+  } finally {
+    gate.resolve();
+    await t.pool.close();
+  }
+});
+
+test('finishing a provider busy hold clears only its own limit record and preserves another model quota record', async () => {
+  let limits!: Limits;
+  const t = team(async r => {
+    if (r.text?.includes('busy-wait')) {
+      limits.hold('p', 60);
+      await r.beforeModel(false);
+    }
+  });
+  limits = (t.pool as unknown as { limits: Limits }).limits;
+  const m = t.add('b', { model: 'p/one' });
+  const quotaLimit = { kind: 'quota' as const, model: 'p/other', until: Date.now() + 60_000 };
+  m.limit = quotaLimit;
+  try {
+    t.send(m, 'busy-wait');
+    await untilClaim(() => m.limit !== quotaLimit);
+    await t.pool.idle('b');
+    expect(m.limit).toEqual(quotaLimit);
+  } finally {
+    await t.pool.close();
+  }
+});
+
+test('restarting on a still-cooling model after swarm model pauses with cooldown reason and limit info, not generic failure', async () => {
+  const t = team(async () => {});
+  const limits = (t.pool as unknown as { limits: Limits }).limits;
+  limits.exhaust('p/one', 'busy');
+  const m = t.add('cool', { model: 'p/one', models: undefined });
+  try {
+    t.send(m, 'try-cooled-model');
+    await untilClaim(() => m.state === 'paused');
+    expect(m.state).toBe('paused');
+    expect(m.limit?.kind).toBe('busy');
+    expect(m.limit?.model).toBe('p/one');
+    expect((m.limit?.until ?? 0)).toBeGreaterThan(Date.now());
+    const lastPost = t.board.posts.filter(p => p.author === 'cool').at(-1);
+    expect(lastPost?.body).toBe(`@coordinator ${limitReasons.busy.tr}`);
+    expect(limitStatusText(m.limit, 'tr')).toContain('geçici bekleme');
+  } finally {
+    await t.pool.close();
+  }
+});
+
+test('an expired idle limit clears from member and notifies board subscribers (UI and web SSE) without new recurring timers or journal writes', async () => {
+  const gate = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const t = team(async () => { entered.resolve(); await gate.promise; });
+  const m = t.add('idle-lim', { model: 'p/one' });
+  let notifications = 0;
+  let saves = 0;
+  const unsubscribe = t.board.subscribe(() => { notifications++; });
+  const save = t.board.save.bind(t.board);
+  t.board.save = event => { saves++; return save(event); };
+  try {
+    t.send(m, 'hold-for-expiry');
+    await entered.promise;
+    m.limit = { kind: 'busy', model: 'p/one', until: Date.now() + 120 };
+    t.board.update(m);
+    notifications = 0;
+    saves = 0;
+    const job = (t.pool as unknown as { jobs: Map<string, { watchLimitExpiry(): void }> }).jobs.get('idle-lim')!;
+    job.watchLimitExpiry();
+    expect(notifications).toBe(0);
+    expect(saves).toBe(0);
+    await new Promise(resolve => setTimeout(resolve, 200));
+    expect(notifications).toBeGreaterThan(0);
+    expect(saves).toBe(0);
+    expect(m.limit).toBeUndefined();
+  } finally {
+    gate.resolve();
+    unsubscribe();
+    await t.pool.close();
+  }
+});
+
+test('private first job on an exhausted model records no limit and never posts a quota message', async () => {
+  const t = team(async () => {});
+  const limits = (t.pool as unknown as { limits: Limits }).limits;
+  limits.exhaust('p/one', 'quota');
+  const m = t.add('priv-first', { model: 'p/one' });
+  const saves: unknown[] = [];
+  const save = t.board.save.bind(t.board);
+  t.board.save = event => { saves.push(event); save(event); };
+  const postsBefore = t.board.posts.length;
+  try {
+    t.pool.send(m, { kind: 'private', text: 'private-first-task' });
+    await untilClaim(() => m.state === 'paused');
+    await t.pool.idle('priv-first').catch(() => {});
+    expect(m.limit).toBeUndefined();
+    expect(JSON.stringify(saves)).not.toMatch(/"limit":\{/);
+    expect(t.board.posts).toHaveLength(postsBefore);
+    expect(t.requests).toHaveLength(0);
+  } finally {
+    await t.pool.close();
+  }
+});
+
+test('pool routes record_test_evidence for public worker turns and blocks it in private turns and observers', async () => {
+  const recorded: { name: string; input: unknown }[] = [];
+  const results: string[] = [];
+  let privateError = '';
+  const t = team(async r => {
+    if (r.direct) {
+      try { await r.invoke('record_test_evidence', { command: 'bun test', exitCode: 0 }); }
+      catch (error) { privateError = (error as Error).message; }
+      return;
+    }
+    results.push(await r.invoke('record_test_evidence', { command: 'bun test', exitCode: 0 }));
+  });
+  (t.swarm as unknown as { recordEvidence: (name: string, input: unknown) => Promise<string> }).recordEvidence =
+    async (name, input) => { recorded.push({ name, input }); return 'kayıt tamam'; };
+  const m = t.add('ev', { paths: ['src/a.ts'] });
+  const obs = t.add('monitor', { readOnly: true });
+  try {
+    t.send(m, 'public-evidence');
+    await untilClaim(() => results.length === 1);
+    expect(recorded).toEqual([{ name: 'ev', input: { command: 'bun test', exitCode: 0 } }]);
+    t.pool.send(m, { kind: 'private', text: 'private-evidence' });
+    await t.pool.idle('ev');
+    expect(privateError).toContain('Private turn');
+    expect(recorded).toHaveLength(1);
+    t.send(obs, 'observer-check');
+    await t.pool.idle('monitor');
+    expect(recorded).toHaveLength(1);
+  } finally {
+    await t.pool.close();
+  }
+});
+
+test('reported tokens stay per model, skip direct and zero usage, dedupe repeats and never journal direct counts', async () => {
+  const gate = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const t = team(async r => { if (r.text?.includes('hold-tokens')) { entered.resolve(); await gate.promise; } });
+  const m = t.add('tok', { model: 'p/one' });
+  const events: unknown[] = [];
+  const save = t.board.save.bind(t.board);
+  t.board.save = event => { events.push(event); save(event); };
+  const usage = (input: number, output: number) => ({
+    input, output, cacheRead: 0, cacheWrite: 0, totalTokens: input + output,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  });
+  try {
+    t.send(m, 'hold-tokens');
+    await entered.promise;
+    const onUsage = t.options.get('tok')!.onUsage!;
+    expect(m.tokens).toBeUndefined();
+    expect(reportedTokensText(m.tokens, 'tr')).toBe('bildirilen token: bilinmiyor');
+    onUsage(usage(0, 0), false);
+    expect(m.tokens).toBeUndefined();
+
+    const first = usage(10, 5);
+    onUsage(first, false);
+    onUsage(first, false);
+    expect(m.tokens).toEqual({ 'p/one': 15 });
+
+    onUsage(usage(900, 123), true);
+    expect(m.tokens).toEqual({ 'p/one': 15 });
+    expect(JSON.stringify(events)).not.toContain('900');
+
+    const { setModelTemporary } = t.hosts.get('tok')!.session;
+    await setModelTemporary.call(t.hosts.get('tok')!.session, { provider: 'p', id: 'two', contextWindow: 100000 } as never);
+    onUsage(usage(20, 6), false);
+    expect(m.tokens).toEqual({ 'p/one': 15, 'p/two': 26 });
+    expect(reportedTokensText(m.tokens, 'en')).toBe('reported tokens: p/one 15, p/two 26');
+  } finally {
+    gate.resolve();
+    await t.pool.close();
+  }
+});
+
+test('quota and busy cooldowns render separately, busy shows remaining time and lifts after the provider hold ends', async () => {
+  let limits!: Limits;
+  const duringHold = Promise.withResolvers<void>();
+  const afterHold = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const t = team(async r => {
+    if (r.text?.includes('fail-quota')) throw new Error('billing quota exhausted');
+    if (r.text?.includes('start-busy')) {
+      limits.hold('p', 150);
+      const pending = r.beforeModel(false);
+      duringHold.resolve();
+      await pending;
+      afterHold.resolve();
+      await gate.promise;
+    }
+  });
+  limits = (t.pool as unknown as { limits: Limits }).limits;
+  const m = t.add('m', { model: 'p/one' });
+  const busy = t.add('busy', { model: 'p/two' });
+  try {
+    t.send(m, 'fail-quota');
+    await untilClaim(() => m.state === 'paused');
+    expect(m.limit?.kind).toBe('quota');
+    expect(limitStatusText(m.limit, 'tr')).toContain('kota doldu');
+    expect(limitStatusText(m.limit, 'en')).toContain('quota exhausted');
+    expect(limitStatusText(m.limit, 'en', (m.limit?.until ?? 0) + 1)).toBe('');
+
+    t.send(busy, 'start-busy');
+    await duringHold.promise;
+    expect(busy.limit?.kind).toBe('busy');
+    expect(limitStatusText(busy.limit, 'tr')).toMatch(/geçici bekleme .* \d+ sn/);
+    expect(busy.activity).toContain('Sağlayıcı bekleniyor');
+    await afterHold.promise;
+    expect(busy.limit).toBeUndefined();
+    expect(busy.activity).not.toContain('Sağlayıcı bekleniyor');
+  } finally {
+    gate.resolve();
+    await t.pool.close();
+  }
+});
+
+test('an uncontended single claim publishes Queued activity exactly once', async () => {
+  const t = team(async () => {});
+  const m = t.add('solo', { paths: ['src/solo.ts'] });
+  let queuedUpdates = 0;
+  const update = t.board.update.bind(t.board);
+  const queuedLabel = t.board.language === 'tr' ? 'Sırada' : 'Queued';
+  t.board.update = member => {
+    if (member === m && member.activity === queuedLabel) queuedUpdates++;
+    update(member);
+  };
+  try {
+    t.send(m, 'only-once');
+    await untilClaim(() => t.requests.length === 1);
+    await t.pool.idle('solo');
+    expect(queuedUpdates).toBe(1);
+  } finally {
+    await t.pool.close();
+  }
+});
+
+test('declared canonical repo root through a symlink cwd is labeled entire repo', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'swarm-root-link-'));
+  const realRoot = realpathSync(process.cwd());
+  const alias = join(dir, 'root-link');
+  symlinkSync(realRoot, alias);
+  const gate = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const t = team(async r => {
+    if (r.text?.includes('hold-root')) { entered.resolve(); await gate.promise; }
+  });
+  const holder = t.add('holder', { cwd: alias, paths: [realRoot] });
+  const waiter = t.add('waiter', { cwd: alias, paths: ['src'] });
+  try {
+    t.send(holder, 'hold-root');
+    await entered.promise;
+    t.send(waiter);
+    await untilClaim(() => waiter.activity.includes('yazıyor'));
+    expect(waiter.activity).toBe('holder şu an yazıyor (tüm repo)');
+  } finally {
+    gate.resolve();
+    await t.pool.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+async function untilClaim(ok: () => boolean) {
+  for (let i = 0; i < 100 && !ok(); i++) await new Promise(resolve => setTimeout(resolve, 0));
+}
+
+test('queued claim activity names the first blocker, updates and clears on grant or cancel without absolute paths', async () => {
+  const gateA = Promise.withResolvers<void>();
+  const gateB = Promise.withResolvers<void>();
+  const enteredA = Promise.withResolvers<void>();
+  const t = team(async r => {
+    if (r.text?.includes('hold-a')) { enteredA.resolve(); await gateA.promise; }
+    if (r.text?.includes('wait-b')) await gateB.promise;
+  });
+  // Absolute in-workspace declaration must still render only its repo-relative label.
+  const a = t.add('a', { paths: [join(process.cwd(), 'src/a.ts')] });
+  const b = t.add('b', { paths: ['src/a.ts', 'src/c.ts'] });
+  const c = t.add('c', { paths: ['src/c.ts'] });
+  try {
+    t.send(a, 'hold-a');
+    await enteredA.promise;
+    t.send(b, 'wait-b');
+    await untilClaim(() => b.activity.includes('yazıyor'));
+    expect(b.activity).toBe('a şu an yazıyor (src/a.ts)');
+    expect(b.activity).not.toContain(process.cwd());
+
+    t.send(c, 'wait-c');
+    await untilClaim(() => c.activity.includes('bekliyor'));
+    expect(c.activity).toBe('b sırada önde bekliyor (src/c.ts)');
+
+    t.board.languageMode = 'en';
+    t.pool.refreshLanguage();
+    expect(c.activity).toBe('b is waiting ahead in queue (src/c.ts)');
+
+    gateA.resolve();
+    await untilClaim(() => c.activity.includes('is writing now'));
+    expect(c.activity).toBe('b is writing now (src/c.ts)');
+    expect(t.requests.map(r => r.name)).toEqual(['a', 'b']);
+
+    gateB.resolve();
+    await untilClaim(() => !c.activity.includes('b is'));
+    expect(c.activity).not.toContain('b is');
+    expect(c.activity).not.toContain(process.cwd());
+  } finally {
+    gateA.resolve();
+    gateB.resolve();
+    await t.pool.close();
+  }
+});
+
+test('a second queued mail shows its claim blocker instead of the previous turn activity', async () => {
+  const gateA = Promise.withResolvers<void>();
+  const enteredA = Promise.withResolvers<void>();
+  let queuedSecond = false;
+  const t = team(async r => {
+    if (r.text?.includes('hold-a')) { enteredA.resolve(); await gateA.promise; return; }
+    if (r.text?.includes('first-b') && !queuedSecond) {
+      queuedSecond = true;
+      // First turn holds 'test'; second turn overlaps a's claim and is queued behind b1 in the same batch.
+      b.paths = ['src'];
+      t.send(b, 'second-b');
+    }
+  });
+  const a = t.add('a', { paths: ['src'] });
+  const b = t.add('b', { paths: ['test'] });
+  try {
+    t.send(a, 'hold-a');
+    await enteredA.promise;
+    t.send(b, 'first-b');
+    await untilClaim(() => b.activity.includes('yazıyor'));
+    expect(b.activity).toBe('a şu an yazıyor (src)');
+  } finally {
+    gateA.resolve();
+    await t.pool.close();
+  }
+});
+
+test('an unscoped claim reservation is described as the whole repo', async () => {
+  const gate = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const t = team(async r => {
+    if (r.text?.includes('hold-all')) { entered.resolve(); await gate.promise; }
+  });
+  const holder = t.add('holder', { paths: [] });
+  const waiter = t.add('waiter', { paths: ['README.md'] });
+  try {
+    t.send(holder, 'hold-all');
+    await entered.promise;
+    t.send(waiter);
+    await untilClaim(() => waiter.activity.includes('yazıyor'));
+    expect(waiter.activity).toBe('holder şu an yazıyor (tüm repo)');
+    t.board.languageMode = 'en';
+    t.pool.refreshLanguage();
+    expect(waiter.activity).toBe('holder is writing now (entire repo)');
+    expect(waiter.activity).not.toContain(process.cwd());
+  } finally {
+    gate.resolve();
+    await t.pool.close();
+  }
+});
+
+test('an unmappable repo-relative label uses neutral scope wording and never leaks the path', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'swarm-label-'));
+  const alias = join(dir, 'repo-link');
+  symlinkSync(process.cwd(), alias);
+  const gate = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const t = team(async r => {
+    if (r.text?.includes('hold-sym')) { entered.resolve(); await gate.promise; }
+  });
+  const absFile = join(process.cwd(), 'src/a.ts');
+  const holder = t.add('holder', { paths: [absFile], cwd: alias });
+  const waiter = t.add('waiter', { paths: ['src/a.ts'], cwd: alias });
+  try {
+    t.send(holder, 'hold-sym');
+    await entered.promise;
+    t.send(waiter);
+    await untilClaim(() => waiter.activity.includes('yazıyor'));
+    expect(waiter.activity).toBe('holder şu an yazıyor (çakışan kapsam)');
+    expect(waiter.activity).not.toContain(absFile);
+    expect(waiter.activity).not.toContain(dir);
+  } finally {
+    gate.resolve();
+    await t.pool.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('retire clears a waiting claim note without a closing job re-adding or journaling the member', async () => {
+  const gate = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const t = team(async r => {
+    if (r.text?.includes('hold-retire')) { entered.resolve(); await gate.promise; }
+  });
+  const pi = { ...t.swarm.pi, appendEntry() {} } as unknown as Swarm['pi'];
+  const ctx = { ...t.swarm.ctx, isProjectTrusted: () => false, setInterval, clearTimer: clearInterval,
+    modelRegistry: { mirrorInputs: () => ({ settings: Settings.isolated() }) },
+    sessionManager: { getBranch: () => [], getSessionId: () => 'pool', getSessionFile: () => undefined },
+  } as unknown as Swarm['ctx'];
+  const swarm = new Swarm(pi, ctx);
+  const pool = new WorkerPool(swarm, t.open);
+  Object.assign(swarm, { pool });
+  const { board } = swarm;
+  board.record({ type: 'start', goal: 'work', title: 'work' });
+  const holder = t.add('holder', { paths: ['src'] });
+  const waiter = t.add('waiter', { paths: ['src/a.ts'] });
+  board.update(holder);
+  board.update(waiter);
+  try {
+    pool.send(holder, { kind: 'wake', text: 'hold-retire' });
+    await entered.promise;
+    pool.send(waiter, { kind: 'wake', text: 'wait-retire' });
+    await untilClaim(() => waiter.activity.includes('yazıyor'));
+    let saves = 0;
+    const save = board.save.bind(board);
+    board.save = event => { saves++; return save(event); };
+    await swarm.manage({ action: 'kill', name: 'waiter' });
+    expect(waiter.state).toBe('killed');
+    expect(waiter.activity).toBe('');
+    const afterRetire = saves;
+    await pool.close('waiter');
+    expect(saves).toBe(afterRetire);
+    expect(board.members.get('waiter')).toBe(waiter);
+  } finally {
+    gate.resolve();
+    await pool.close();
+  }
+});
+
+test('resuming or waking an interrupted member seeds public task memory without private inputs or tool replay', async () => {
+  const t = team(async () => {});
+  const m = t.add('res', { paths: ['src/a.ts'] });
+  t.board.record({ type: 'history', name: 'res', messages: [
+    { role: 'user', content: 'PUBLIC-BRIEF-GOAL', timestamp: 1 },
+    { role: 'assistant', api: 'openai-completions', provider: 'p', model: 'm', stopReason: 'toolUse',
+      content: [{ type: 'toolCall', id: 'old1', name: 'bash', arguments: { command: 'echo OLD-TOOL-CALL' } }],
+      usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, timestamp: 2 } as never,
+    { role: 'user', content: 'OLD-PRIVATE-SECRET', timestamp: 3, swarmPrivate: true } as never,
+  ] });
+  m.interrupted = true;
+  try {
+    // Even an ordinary public @mention wake on an interrupted worker must keep its history.
+    t.send(m, 'ordinary-wake');
+    await t.pool.idle('res');
+    expect(m.interrupted).toBe(false);
+    const seeded = t.hosts.get('res')!.session.agent.state.messages.map(msg => JSON.stringify(msg)).join('\n');
+    expect(seeded).toContain('PUBLIC-BRIEF-GOAL');
+    expect(seeded).not.toContain('OLD-PRIVATE-SECRET');
+    // No tool was executed during seeding or waking (mock harness executes only via explicit run hooks).
+  } finally {
+    await t.pool.close();
+  }
+});
+
+test('real SDK Agent turn with seeded history pairs an unresolved trailing toolCall with a placeholder and never replays the tool', async () => {
+  const { Agent } = await import('@oh-my-pi/pi-agent-core');
+  const { createAssistantMessageEventStream } = await import('@oh-my-pi/pi-ai');
+  const { seedBranch } = await import('../src/worker-context.ts');
+  let executed = 0;
+  let captured: { role: string; content: unknown }[] = [];
+  const tool = {
+    name: 'bash', description: 'test', parameters: { type: 'object' },
+    label: 'bash', execute: async () => { executed++; return { content: [{ type: 'text', text: 'ran' }] }; },
+  };
+  const model = { id: 'm', provider: 'openai', api: 'openai-completions', name: 'm', baseUrl: 'https://example.test',
+    reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 10000, maxTokens: 100 } as never;
+  const agent = new Agent({
+    initialState: { model, tools: [tool] } as never,
+    transformProviderContext: (context: { messages: { role: string; content: unknown }[] }) => {
+      captured = context.messages as never;
+      return context as never;
+    },
+    streamFn: () => {
+      const msg = {
+        role: 'assistant', api: 'openai-completions', provider: 'openai', model: 'm', stopReason: 'stop',
+        content: [{ type: 'text', text: 'ok' }],
+        usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        timestamp: Date.now(),
+      } as const;
+      const s = createAssistantMessageEventStream();
+      s.push({ type: 'done', reason: 'stop', message: msg as never });
+      return s;
+    },
+  } as never);
+  const appended: { role: string; content: unknown }[] = [];
+  const history = [
+    { role: 'user', content: 'PUBLIC-BRIEF-GOAL', timestamp: 1 },
+    { role: 'assistant', api: 'openai-completions', provider: 'openai', model: 'm', stopReason: 'toolUse',
+      content: [{ type: 'toolCall', id: 'call1', name: 'bash', arguments: { command: 'echo HISTORIC' } }],
+      usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, timestamp: 2 },
+    { role: 'user', content: 'OLD-PRIVATE-SECRET', timestamp: 3, swarmPrivate: true } as never,
+  ] as never[];
+  seedBranch({
+    agent: { replaceMessages: (m: unknown[]) => { (agent as unknown as { state: { messages: unknown[] } }).state.messages = m as never; } },
+    sessionManager: { appendMessage: ((m: never) => { appended.push(m); return 'id'; }) as never },
+  }, history);
+  await agent.prompt('devam');
+  const wire = JSON.stringify(captured);
+  expect(wire).toContain('PUBLIC-BRIEF-GOAL');
+  expect(wire).not.toContain('OLD-PRIVATE-SECRET');
+  expect(executed).toBe(0);
+  // Outgoing LLM context (after pi-ai transformMessages) pairs call1 with a synthetic toolResult so the provider does not reject an unmatched toolCall.
+  const { transformMessages } = await import('@oh-my-pi/pi-ai/providers/transform-messages');
+  const transformed = transformMessages(captured as never, model);
+  const toolResults = transformed.filter(m => (m as { role: string; toolCallId?: string }).toolCallId === 'call1');
+  expect(toolResults).toHaveLength(1);
 });

@@ -373,7 +373,8 @@ export async function openWorker(ctx: ExtensionContext, options: WorkerOptions):
       last = message;
       const row = hubMessage(message, privateTurn);
       turn.append(row);
-      options.onUsage?.(message.usage, privateTurn);
+      // Auto-retry emits message_end for the failed attempt before retrying; its partial usage must not double count.
+      if (message.stopReason !== 'error' && message.stopReason !== 'aborted') options.onUsage?.(message.usage, privateTurn);
       result = privateTurn ? visible(message) : row.content[0]?.type === 'text' ? row.content[0].text : '';
       if (result) options.onText?.(result, privateTurn);
     });

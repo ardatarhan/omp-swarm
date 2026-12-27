@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { Board, type BoardEvent } from "./board.ts";
+import { Board, observer, type BoardEvent } from "./board.ts";
 
 const key = "omp-swarm.v1";
 
@@ -26,6 +26,13 @@ function replayable(event: BoardEvent, nextPost: number): boolean {
     case "compact":
       return typeof event.name === "string" && typeof event.compaction?.summary === "string" &&
         Number.isSafeInteger(event.compaction.from);
+    case "evidence": {
+      const record = event.evidence;
+      return record === undefined || (typeof record.command === "string" && record.command.length > 0 &&
+        Number.isInteger(record.exitCode) && typeof record.fingerprint === "string" &&
+        typeof record.by === "string" && (record.scope === "main" || record.scope === "copy") &&
+        true);
+    }
     case "plan":
       return !!event.plan?.goal && !!event.plan.tasks && Array.isArray(event.plan.threads);
     case "narration":
@@ -85,8 +92,14 @@ export function restore(pi: ExtensionAPI, ctx: ExtensionContext): Board {
       board.apply(event);
     }
     for (const member of board.members.values()) {
-      if (member.state === "working") member.state = "waiting";
+      const wasWorking = member.state === "working";
+      if (wasWorking) member.state = "waiting";
+      // Derived purely from the journal on every restore; never persisted by restore itself.
+      member.interrupted = (wasWorking || member.interrupted === true) && !board.done && !board.completed &&
+        member.name !== "coordinator" && !observer(member.name);
       member.activity = "";
+      // Limit cooldowns live in the in-memory Limits instance, which does not survive restore.
+      member.limit = undefined;
     }
   }
   board.save = event => pi.appendEntry(key, event);

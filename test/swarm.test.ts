@@ -1,10 +1,17 @@
 import { afterEach, expect, spyOn, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import { Settings, type ExtensionAPI, type ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { __saveDirsForTests, setAgentDir } from '@oh-my-pi/pi-utils/dirs';
+import { Board, type Member as BoardMember } from '../src/board.ts';
 import { Swarm, canFinish } from '../src/swarm.ts';
+import { liveRecipients } from '../src/commands.ts';
+import { inputHook } from '../index.ts';
+import { WorkerPool } from '../src/pool.ts';
+import { resumeCommand } from '../src/resume.ts';
+import { restore } from '../src/journal.ts';
 import { currentAssignment } from '../src/overview.ts';
 import type { BoardEvent, Member } from '../src/board.ts';
 
@@ -69,7 +76,15 @@ async function fixture(settings = Settings.isolated()) {
   await swarm.start('İlk görev');
   const add = (name: string) => swarm.manage({ action: 'add', name, brief: 'Kontrol et', paths: ['src'] });
   const finish = () => swarm.manage({ action: 'finish', summary: 'Kontrol edildi.' });
-  return { swarm, board, branch, park, sent, messages, warnings, add, finish, cwd, timers: () => checks.length, tick: () => checks.at(-1)?.() };
+  const drafts: string[] = [];
+  const hookCtx = {
+    cwd, agent: { kind: 'main' as const },
+    ui: {
+      notify: (text: string) => warnings.push(text),
+      setEditorText: (text: string) => drafts.push(text),
+    },
+  };
+  return { swarm, board, branch, park, sent, messages, warnings, add, finish, cwd, hookCtx, drafts, timers: () => checks.length, tick: () => checks.at(-1)?.() };
 }
 
 test('R3: completion is valid only for the same assigned, idle, open work version', () => {
@@ -517,6 +532,252 @@ test('only explicit forks copy parked history; changing a paused model never cha
   expect(JSON.stringify(board.posts)).not.toContain('local-42');
 });
 
+test('explicit model switch clears only the previous model limit and keeps tokens, while reselecting the same model keeps its limit', async () => {
+  const { swarm, board, add, park } = await fixture();
+  await add('dev');
+  park('dev');
+  const m = board.members.get('dev')!;
+  m.limit = { kind: 'quota', model: 'fixture/one' };
+  m.tokens = { 'fixture/one': 77 };
+  board.update(m);
+  await swarm.manage({ action: 'model', name: 'dev', model: 'two' });
+  expect(m.model).toBe('fixture/two');
+  expect(m.limit).toBeUndefined();
+  expect(m.tokens).toEqual({ 'fixture/one': 77 });
+
+  m.model = 'fixture/one';
+  m.limit = { kind: 'busy', model: 'fixture/one', until: Date.now() + 30_000 };
+  board.update(m);
+  park('dev');
+  await swarm.manage({ action: 'model', name: 'dev', model: 'one' });
+  expect(m.limit).toEqual(expect.objectContaining({ kind: 'busy', model: 'fixture/one' }));
+});
+
+function gitIn(cwd: string, ...args: string[]) {
+  return execFileSync('git', args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] }).toString('utf8');
+}
+
+async function evidenceFixture() {
+  const f = await fixture();
+  gitIn(f.cwd, 'init', '-q');
+  gitIn(f.cwd, 'config', 'user.email', 'test@example.com');
+  gitIn(f.cwd, 'config', 'user.name', 'Test');
+  mkdirSync(join(f.cwd, 'src'), { recursive: true });
+  writeFileSync(join(f.cwd, 'src/a.ts'), 'one\n');
+  gitIn(f.cwd, 'add', '.');
+  gitIn(f.cwd, 'commit', '-qm', 'init');
+  await f.add('dev');
+  f.park('dev');
+  return f;
+}
+
+test('finish rejects stale or non-zero evidence naming the command, accepts commit alone, and ignores latest per-command history only', async () => {
+  const { swarm, board, cwd, finish, park } = await evidenceFixture();
+  // No evidence recorded -> today's finish behavior.
+  await finish();
+  expect(board.completed).toBe(true);
+
+  // New goal clears evidence from the previous goal.
+  await swarm.start('İkinci görev');
+  expect(board.evidence).toEqual([]);
+  swarm.post('coordinator', '@dev devam');
+  park('dev');
+
+  writeFileSync(join(cwd, 'src/a.ts'), 'two\n');
+  await swarm.recordEvidence('dev', { command: 'bun test', exitCode: 0 });
+  expect(board.evidence).toHaveLength(1);
+  expect(JSON.stringify(board.evidence)).not.toContain(cwd);
+  await finish();
+  expect(board.completed).toBe(true);
+
+  await swarm.start('Üçüncü görev');
+  swarm.post('coordinator', '@dev devam');
+  park('dev');
+  // Commit only must not stale the evidence.
+  gitIn(cwd, 'add', '.');
+  gitIn(cwd, 'commit', '-qm', 'change');
+  // Record after commit to bind to current content, then edit content -> stale.
+  await swarm.recordEvidence('dev', { command: 'bun test', exitCode: 0 });
+  writeFileSync(join(cwd, 'src/a.ts'), 'three\n');
+  await expect(finish()).rejects.toThrow(/bun test/);
+  await expect(finish()).rejects.toThrow(/eski|stale/i);
+  expect(board.completed).toBe(false);
+});
+
+test('commit alone does not stale evidence and latest record per command wins while another failed command still rejects finish', async () => {
+  const { swarm, cwd, finish, park } = await evidenceFixture();
+  writeFileSync(join(cwd, 'src/a.ts'), 'updated\n');
+  await swarm.recordEvidence('dev', { command: 'bun test', exitCode: 1 });
+  await swarm.recordEvidence('dev', { command: 'bun test', exitCode: 0 });
+  expect(swarm.board.evidence).toHaveLength(1);
+  gitIn(cwd, 'add', '.');
+  gitIn(cwd, 'commit', '-qm', 'update');
+  await finish();
+
+  await swarm.start('Yeni görev');
+  swarm.post('coordinator', '@dev devam');
+  park('dev');
+  writeFileSync(join(cwd, 'src/a.ts'), 'again\n');
+  await swarm.recordEvidence('dev', { command: 'npm run check', exitCode: 0 });
+  await swarm.recordEvidence('dev', { command: 'bun test', exitCode: 2 });
+  await expect(finish()).rejects.toThrow(/bun test.*2/s);
+  await expect(finish()).rejects.not.toThrow(/npm run check/);
+});
+
+test('copy evidence is valid only while the main tree matches the copy fingerprint, and restores from journal without absolute paths', async () => {
+  const { swarm, board, cwd, branch } = await evidenceFixture();
+  const copyDir = join(cwd, '..', 'worker-copy');
+  cpSync(cwd, copyDir, { recursive: true, filter: source => relative(cwd, source).split(sep)[0] !== '.git' });
+  gitIn(copyDir, 'init', '-q');
+  const dev = board.members.get('dev')!;
+  dev.cwd = copyDir;
+  await swarm.recordEvidence('dev', { command: 'bun test', exitCode: 0 });
+  expect(board.evidence[0].scope).toBe('copy');
+  // Main tree has identical content -> copy evidence validates against main.
+  await swarm.manage({ action: 'finish', summary: 'Tamamlandı.' });
+  expect(board.completed).toBe(true);
+
+  // Persisted evidence survives a fresh Swarm restore and contains no absolute paths.
+  await swarm.dispose();
+  const restored = new Swarm(swarm.pi, swarm.ctx);
+  cleanup.push(() => restored.dispose());
+  expect(restored.board.evidence).toEqual(board.evidence);
+  expect(branch.some(e => e.data.type === 'evidence')).toBe(true);
+  expect(JSON.stringify(restored.board.evidence)).not.toContain(copyDir);
+
+});
+
+test('recordEvidence discards the result if a new goal starts, member retires or swarm stops during hashing', async () => {
+  const f = await evidenceFixture();
+  const { swarm, board, cwd } = f;
+  writeFileSync(join(cwd, 'src/a.ts'), 'hash me\n');
+
+  const p1 = swarm.recordEvidence('dev', { command: 'bun test', exitCode: 0 });
+  (swarm as unknown as { goalVersion: number }).goalVersion++;
+  await expect(p1).rejects.toThrow();
+  expect(board.evidence).toEqual([]);
+
+  const p2 = swarm.recordEvidence('dev', { command: 'bun test', exitCode: 0 });
+  board.members.delete('dev');
+  await expect(p2).rejects.toThrow();
+  expect(board.evidence).toEqual([]);
+
+  const p3 = swarm.recordEvidence('dev', { command: 'bun test', exitCode: 0 }).catch(e => e);
+  await swarm.dispose();
+  const r3 = await p3;
+  expect(r3).toBeInstanceOf(Error);
+  expect(board.evidence).toEqual([]);
+});
+
+test('recordEvidence rejects outside-workspace absolute paths and secret-looking values without echoing them, and rewrites repo paths relatively', async () => {
+  const { swarm, board, cwd } = await evidenceFixture();
+  const outside = '/private/var/tmp/forbidden-workspace/x.txt';
+  for (const bad of [
+    `bun test ${outside}`,
+    'API_TOKEN=topsecret123 bun test',
+    'bun test MY_KEY=anothersecret456',
+    'curl -H "Authorization: Bearer bearertok999" https://example.test',
+    'curl https://alice:hunter2pw@example.test/run',
+  ]) {
+    const error = await swarm.recordEvidence('dev', { command: bad, exitCode: 0 }).then(() => undefined, e => e as Error);
+    expect(error).toBeInstanceOf(Error);
+    expect(error!.message).toMatch(/göreli|relative/i);
+    for (const token of [outside, 'topsecret123', 'anothersecret456', 'bearertok999', 'hunter2pw']) {
+      expect(error!.message).not.toContain(token);
+    }
+    expect(board.evidence).toEqual([]);
+  }
+
+  // The relative form of the same path stays accepted, and both stay distinct records.
+  await swarm.recordEvidence('dev', { command: 'bun test src/a.ts', exitCode: 0 });
+  expect(board.evidence).toHaveLength(1);
+  expect(board.evidence[0].command).toBe('bun test src/a.ts');
+  expect(JSON.stringify(board.evidence)).not.toContain(cwd);
+
+  // Absolute-path forms are rejected in one table: bare `/`, deep paths, flags, quotes,
+  // subshells, file://, tilde; relative `./` and `../` and https:// URLs stay accepted.
+  const rejected = [
+    'check /',
+    `check ${cwd}/src/a.ts`,
+    `--config=${cwd}/src/a.ts`,
+    `CACHE=${cwd}/src/a.ts`,
+    `--root=/`,
+    `bun test "${cwd}/src/a.ts"`,
+    `bun test '${cwd}/src/a.ts'`,
+    `(cd ${cwd}/src && bun test)`,
+    `file://${cwd}/src/a.ts`,
+    'bun test ~/src/a.ts',
+    'bun test ~',
+    'bun test //server/share/a.ts',
+    'bun test /',
+    'a:/x',
+    'bun test [/a]',
+    'bun test {/a,/b}',
+    'bun test FILE:///x',
+    'bun test `ls /tmp`',
+  ];
+  const accepted = [
+    'bun test src/a.ts',
+    'check ./src/a.ts',
+    'check ../src/a.ts',
+    '--opt=./x',
+    'curl https://example.test/run',
+    'git diff HEAD~1/x',
+    'sed s/a/b/ file.txt',
+    'a && b',
+  ];
+  for (const command of rejected) {
+    const before = board.evidence.length;
+    const error = await swarm.recordEvidence('dev', { command, exitCode: 0 }).then(() => undefined, e => e as Error);
+    expect(error, command).toBeInstanceOf(Error);
+    expect(error!.message, command).toMatch(/mutlak|absolute/i);
+    expect(error!.message, command).not.toContain(command);
+    expect(board.evidence, command).toHaveLength(before);
+  }
+  let count = 0;
+  for (const command of accepted) {
+    await swarm.recordEvidence('dev', { command, exitCode: 0 });
+    count += 1;
+    expect(board.evidence, command).toHaveLength(count);
+  }
+});
+
+
+test('the 40-command evidence limit rejects a new command explicitly instead of silently evicting an old failure', async () => {
+  const { swarm, finish } = await evidenceFixture();
+  for (let i = 0; i < 40; i++) {
+    await swarm.recordEvidence('dev', { command: `cmd-${i}`, exitCode: i === 0 ? 1 : 0 });
+  }
+  expect(swarm.board.evidence).toHaveLength(40);
+  await expect(swarm.recordEvidence('dev', { command: 'cmd-40-new', exitCode: 0 })).rejects.toThrow(/40/);
+  expect(swarm.board.evidence).toHaveLength(40);
+  await swarm.recordEvidence('dev', { command: 'cmd-0', exitCode: 1 });
+  await expect(finish()).rejects.toThrow(/cmd-0/);
+});
+
+test('finish evidence rejection tells the user to rerun the command on the current tree and record it again', async () => {
+  const { swarm, finish, cwd } = await evidenceFixture();
+  writeFileSync(join(cwd, 'src/a.ts'), 'v2\n');
+  await swarm.recordEvidence('dev', { command: 'bun test', exitCode: 0 });
+  writeFileSync(join(cwd, 'src/a.ts'), 'v3\n');
+  await expect(finish()).rejects.toThrow(/yeniden çalıştır/i);
+});
+
+test('mismatched main tree rejects copy evidence as stale or different content', async () => {
+  const { swarm, board, cwd, finish } = await evidenceFixture();
+  writeFileSync(join(cwd, 'src/a.ts'), 'main differs\n');
+  const copy2 = join(cwd, '..', 'worker-copy-mismatch');
+  cpSync(cwd, copy2, { recursive: true, filter: source => relative(cwd, source).split(sep)[0] !== '.git' });
+  writeFileSync(join(copy2, 'src/a.ts'), 'copy only\n');
+  gitIn(copy2, 'init', '-q');
+  const dev = board.members.get('dev')!;
+  dev.cwd = copy2;
+  await swarm.recordEvidence('dev', { command: 'bun test', exitCode: 0 });
+  expect(board.evidence[0].scope).toBe('copy');
+  await expect(finish()).rejects.toThrow(/bun test/);
+  await expect(finish()).rejects.toThrow(/kopya|copy/i);
+  expect(board.completed).toBe(false);
+});
 test('narrator requires permission, cannot count as assignment, and accepts only fresh summaries', async () => {
   const { swarm, board, sent, finish } = await fixture();
   const request = { action: 'add', name: 'narrator' } as const;
@@ -532,3 +793,320 @@ test('narrator requires permission, cannot count as assignment, and accepts only
   expect(JSON.stringify(swarm.overview())).not.toContain('Başladı');
   expect(board.tasks).toEqual([]);
 });
+
+test('/swarm resume flow restores, waits for user confirmation, sends only one fresh turn and never leaks private cut content', async () => {
+  const f = await fixture();
+  const { swarm: first, branch } = f; const pi = first.pi;
+  await first.start('Kesilen görev');
+  await f.add('dev');
+  f.park('dev');
+  const dev = first.board.members.get('dev')!;
+  first.board.record({ type: 'history', name: 'dev', messages: [
+    { role: 'user', content: 'PRIVATE-INTERRUPT-INPUT', timestamp: 1, swarmPrivate: true } as never,
+    { role: 'toolResult', toolName: 'checkpoint', content: [{ type: 'text', text: 'ok' }],
+      details: { anchor: { name: 'partial-parse', summary: 'Parser yarım' } }, timestamp: 2 } as never,
+  ] });
+  // Record working state into journal last so restore sees state === 'working'.
+  first.board.update({ ...dev, state: 'working', activity: 'private-marker' });
+  await first.dispose();
+
+  const sendSpy = spyOn(WorkerPool.prototype, 'send');
+  const ctx = {
+    ...f.swarm.ctx,
+    ui: { notify: () => {}, confirm: async () => true },
+    sessionManager: { ...f.swarm.ctx.sessionManager, getBranch: () => branch },
+  } as unknown as ExtensionContext;
+  const restored = new Swarm(pi, ctx);
+  cleanup.push(() => restored.dispose());
+  expect(sendSpy).not.toHaveBeenCalled();
+  sendSpy.mockRestore();
+
+  const sent: { name: string; mail: unknown }[] = [];
+  const sendSpy2 = spyOn(WorkerPool.prototype, 'send').mockImplementation(function (this: unknown, ...args: unknown[]) {
+    const [member, mail] = args as [Member, { kind: string; text: string }];
+    sent.push({ name: member.name, mail });
+  });
+  const m = restored.board.members.get('dev')!;
+  try {
+    expect(m.interrupted).toBe(true);
+    expect(restored.board.members.get('coordinator')?.interrupted).toBeFalsy();
+    let notified = '';
+    await resumeCommand({ ...ctx, hasUI: false, ui: { notify: (text: string) => { notified = text; } } } as unknown as ExtensionContext, restored, undefined, 'tr');
+    expect(sent).toHaveLength(0);
+    expect(notified).toContain('/swarm resume');
+
+    const noCtx = { ...ctx, ui: { ...ctx.ui, confirm: async () => false } } as unknown as ExtensionContext;
+    await resumeCommand(noCtx, restored, undefined, 'tr');
+    expect(sent).toHaveLength(0);
+    expect(m.interrupted).toBe(true);
+
+    const baseCtx = { ...ctx, ui: { ...ctx.ui, confirm: async () => true } } as unknown as ExtensionContext;
+    await Promise.all([resumeCommand(baseCtx, restored, undefined, 'tr'), resumeCommand(baseCtx, restored, undefined, 'tr')]);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].name).toBe('dev');
+    const mail = sent[0].mail as { kind: string; text: string };
+    expect(mail.kind).toBe('wake');
+    expect(mail.text).toContain('kısmi');
+    expect(mail.text).toContain('partial-parse');
+    expect(mail.text).not.toContain('PRIVATE-INTERRUPT-INPUT');
+    expect(mail.text).not.toContain('private-marker');
+    expect(m.interrupted).toBe(false);
+  } finally {
+    sendSpy2.mockRestore();
+  }
+
+  // Retire clears the mark on restored members too.
+  const m2 = { ...m, name: 'dev', interrupted: true, state: 'waiting' as const };
+  restored.board.members.set('dev2', { ...m2, name: 'dev2', interrupted: true });
+  await restored.manage({ action: 'kill', name: 'dev2' });
+  expect(restored.board.members.get('dev2')?.interrupted).toBe(false);
+});
+
+test('restored interrupted mark survives a second restore across board.update until a new turn or explicit clear', () => {
+  const board = new Board();
+  board.record({ type: 'start', id: 's', title: 'T', goal: 'G' });
+  board.update({ name: 'dev', brief: 'task-brief', model: 'p/m', level: 'off', cwd: process.cwd(), state: 'working',
+    stage: 'working', cursor: 0, started: 1, activity: '' });
+  const branch: unknown[] = [{ type: 'custom', customType: 'omp-swarm.v1', data: { type: 'start', id: 's', title: 'T', goal: 'G' } }];
+  const makeRestore = (extra: BoardEvent[]) => {
+    const pi = { appendEntry: () => {} } as unknown as ExtensionAPI;
+    const ctx = { sessionManager: { getBranch: () => [...branch, ...extra.map(d => ({ type: 'custom', customType: 'omp-swarm.v1', data: d }))] } } as unknown as ExtensionContext;
+    return restore(pi, ctx);
+  };
+  const firstEvents: BoardEvent[] = [{ type: 'member', member: { ...board.members.get('dev')!, state: 'working' } }];
+  const first = makeRestore(firstEvents);
+  expect(first.members.get('dev')?.interrupted).toBe(true);
+  const m = first.members.get('dev')!;
+  // Before a new turn starts, member is persisted as waiting for any reason; mark must persist to the next restore.
+  m.state = 'waiting';
+  const second = makeRestore([...firstEvents, { type: 'member', member: { ...m } }]);
+  expect(second.members.get('dev')?.interrupted).toBe(true);
+  // New turn clears the mark explicitly on the member snapshot -> next restore does not resurrect it.
+  m.interrupted = false;
+  m.state = 'waiting';
+  const third = makeRestore([...firstEvents, { type: 'member', member: { ...m } }]);
+  expect(third.members.get('dev')?.interrupted).toBe(false);
+});
+
+test('resumeTurn bumps workVersion via hubWork and resume message includes currentAssignment even with empty history', async () => {
+  const f = await fixture();
+  await f.add('dev');
+  f.park('dev');
+  const { swarm, board } = f;
+  const m = board.members.get('dev')!;
+  board.history.delete('dev');
+  m.interrupted = true;
+  m.state = 'waiting';
+  board.update(m);
+  const beforeVersion = (swarm as unknown as { workVersion: number }).workVersion;
+  const ctx = { ...swarm.ctx, hasUI: true, ui: { notify: () => {}, confirm: async () => true } } as unknown as ExtensionContext;
+  const sends: { text: string }[] = [];
+  const poolInstance = (swarm as unknown as { pool: WorkerPool }).pool;
+  const spy = spyOn(poolInstance, 'send').mockImplementation(function (...args: unknown[]) {
+    const [member, mail] = args as [Member, { text: string }];
+    if (member.name === 'dev') sends.push({ text: mail.text });
+  });
+  try {
+    await resumeCommand(ctx, swarm, 'dev', 'tr');
+    expect(sends).toHaveLength(1);
+    expect((swarm as unknown as { workVersion: number }).workVersion).toBeGreaterThan(beforeVersion);
+    expect(sends[0].text).toContain(m.brief);
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+test('recordEvidence runs no await between the freshness check and journal recording', async () => {
+  const { swarm, board } = await evidenceFixture();
+  const claimsModule = await import('../src/claims.ts');
+  let spy: ReturnType<typeof spyOn> | undefined;
+  spy = spyOn(claimsModule, 'canonical').mockImplementation(async (...args: Parameters<typeof claimsModule.canonical>) => {
+    // Simulate member removal happening while the scope canonicalization is awaiting.
+    board.members.delete('dev');
+    spy!.mockRestore();
+    return claimsModule.canonical(...args);
+  });
+  try {
+    await expect(swarm.recordEvidence('dev', { command: 'bun test', exitCode: 0 })).rejects.toThrow();
+    expect(board.evidence).toEqual([]);
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+test('recordEvidence rejects absolute paths in flags assignments quotes cd file:// and tilde', async () => {
+  const { swarm, board, cwd } = await evidenceFixture();
+  // In-workspace absolute forms are rejected too: conversion collapsed distinct commands.
+  const insideError = await swarm.recordEvidence('dev', {
+    command: `--config=${cwd}/src/a.ts CACHE=${cwd}/src/a.ts "${cwd}/src/a.ts" '${cwd}/src/a.ts' (cd ${cwd}/src && bun test) file://${cwd}/src/a.ts`,
+    exitCode: 0,
+  }).then(() => undefined, e => e as Error);
+  expect(insideError).toBeInstanceOf(Error);
+  expect(insideError!.message).toMatch(/mutlak|absolute/i);
+  expect(insideError!.message).not.toContain(`${cwd}/src/a.ts`);
+  expect(board.evidence).toEqual([]);
+
+  const before = board.evidence.length;
+  for (const bad of [
+    '--config=/dış/yol',
+    'CACHE=/dış/yol',
+    '"/dış/yol"',
+    "'/dış/yol'",
+    '(cd /dış/yol && bun test)',
+    'file:///dış/yol',
+    '~/gizli-dosya',
+  ]) {
+    const err = await swarm.recordEvidence('dev', { command: bad, exitCode: 0 }).then(() => undefined, e => e as Error);
+    expect(err).toBeInstanceOf(Error);
+    expect(err!.message).not.toContain('/dış/yol');
+    expect(err!.message).not.toContain('gizli-dosya');
+  }
+  expect(board.evidence.length).toBe(before);
+
+  // Normal URLs and repo-relative paths are not falsely rejected.
+  await swarm.recordEvidence('dev', { command: 'curl https://example.com/a/b && cat src/a/b', exitCode: 0 });
+  expect(board.evidence.at(-1)!.command).toContain('https://example.com/a/b');
+});
+
+test('Swarm.start and restore derive interrupted correctly across three real working-goal sequences', async () => {
+  const openFromJournal = (branch: { type: 'custom'; customType: string; data: BoardEvent }[]) => {
+    const pi = { appendEntry: () => {} } as unknown as ExtensionAPI;
+    const ctx = { sessionManager: { getBranch: () => branch } } as unknown as ExtensionContext;
+    return restore(pi, ctx);
+  };
+  const markWorking = (swarm: Swarm) => {
+    const m = swarm.board.members.get('dev')!;
+    m.state = 'working';
+    swarm.board.update(m);
+  };
+
+  // 1) working -> shutdown -> new goal (on restored session) -> open: no mark.
+  const one = await fixture();
+  await one.add('dev');
+  one.park('dev');
+  markWorking(one.swarm);
+  const restored1 = openFromJournal(one.branch);
+  expect(restored1.members.get('dev')?.interrupted).toBe(true);
+  // User starts a new goal on the restored session's live board via a fresh Swarm over restored board semantics:
+  one.board.update({ ...one.board.members.get('dev')!, state: 'waiting', interrupted: true });
+  await one.swarm.start('ikinci görev');
+  expect(openFromJournal(one.branch).members.get('dev')?.interrupted).toBe(false);
+
+  // 2) working -> goal change while turn still running (no prior interrupted flag) -> shutdown -> open: mark present.
+  const two = await fixture();
+  await two.add('dev');
+  two.park('dev');
+  markWorking(two.swarm);
+  await two.swarm.start('görev değişimi');
+  // Process closes before the turn finishes; journal's last dev snapshot is still the pre-goal working one (or new working).
+  expect(openFromJournal(two.branch).members.get('dev')?.interrupted).toBe(true);
+
+  // 3) starts working under new goal -> shutdown -> open: mark present.
+  const three = await fixture();
+  await three.add('dev');
+  three.park('dev');
+  await three.swarm.start('yeni görev');
+  markWorking(three.swarm);
+  expect(openFromJournal(three.branch).members.get('dev')?.interrupted).toBe(true);
+});
+
+test('evidence distinguishes inner spacing, and rejects control characters and commands longer than 300 chars without slicing', async () => {
+  const { swarm, board, finish } = await evidenceFixture();
+  await swarm.recordEvidence('dev', { command: 'check "a  b"', exitCode: 1 });
+  await swarm.recordEvidence('dev', { command: '  check "a b"  ', exitCode: 0 });
+  expect(board.evidence).toHaveLength(2);
+  expect(board.evidence.map(e => e.command)).toEqual(['check "a  b"', 'check "a b"']);
+  await expect(finish()).rejects.toThrow(/check "a  b"/);
+
+  await expect(swarm.recordEvidence('dev', { command: 'bun test\nsecond line', exitCode: 0 })).rejects.toThrow();
+  await expect(swarm.recordEvidence('dev', { command: 'bun test\t-x', exitCode: 0 })).rejects.toThrow();
+  await expect(swarm.recordEvidence('dev', { command: `bun test ${'a'.repeat(300)}`, exitCode: 0 })).rejects.toThrow(/300/);
+});
+
+test('private checkpoints in imported or old journals never appear in resume prompts or agent detail via shared lastCheckpoint', async () => {
+  const { swarm, board, cwd } = await evidenceFixture();
+  void cwd;
+  const dev = board.members.get('dev')!;
+  dev.interrupted = true;
+  dev.state = 'waiting';
+  board.update(dev);
+  board.history.set('dev', [
+    { role: 'toolResult', toolCallId: 't1', isError: false, toolName: 'checkpoint', content: [{ type: 'text', text: 'ok' }],
+      details: { anchor: { name: 'public-step', summary: 'PUBLIC-SUMMARY' } }, timestamp: 1 } as never,
+    { role: 'toolResult', toolCallId: 't2', isError: false, toolName: 'checkpoint', content: [{ type: 'text', text: 'ok' }], swarmPrivate: true,
+      details: { anchor: { name: 'private-secret-step', summary: 'PRIVATE-SUMMARY-XYZ' } }, timestamp: 2 } as never,
+  ]);
+  const { lastCheckpoint } = await import('../src/resume.ts');
+  expect(lastCheckpoint(board, 'dev')?.name).toBe('public-step');
+
+  const { AgentDetail } = await import('../src/agent-detail.ts');
+  const rendered = new AgentDetail(board, 'dev', undefined).render(140, 40).join('\n');
+  expect(rendered).toContain('public-step');
+  expect(rendered).not.toContain('private-secret-step');
+  expect(rendered).not.toContain('PRIVATE-SUMMARY-XYZ');
+
+  const sent: string[] = [];
+  const poolInstance = (swarm as unknown as { pool: WorkerPool }).pool;
+  const spy = spyOn(poolInstance, 'send').mockImplementation(function (...args: unknown[]) {
+    sent.push((args[1] as { text: string }).text);
+  });
+  try {
+    swarm.resumeTurn(dev, `ctx ${lastCheckpoint(board, 'dev')!.name}`);
+    expect(sent[0]).toContain('public-step');
+    expect(sent[0]).not.toContain('private-secret-step');
+  } finally {
+    spy.mockRestore();
+  }
+});
+test('input hook blocks retired and near-miss addressees on the real board without a model turn', async () => {
+  const { swarm, board, sent, warnings, drafts, hookCtx } = await fixture();
+  await swarm.manage({ action: 'add', name: 'dev', brief: 'Kontrol et', paths: ['src'] });
+  await swarm.manage({ action: 'add', name: 'alfa', brief: 'Kontrol et', paths: ['src/api'] });
+  await swarm.manage({ action: 'add', name: 'ulfa', brief: 'Kontrol et', paths: ['src/web'] });
+  await swarm.manage({ action: 'add', name: 'scout', brief: 'Kontrol et', paths: ['docs'] });
+  await swarm.manage({ action: 'kill', name: 'scout' });
+  const posts = board.posts.length;
+
+  // Exact live name: queued privately for that member only.
+  const deliveries = sent.length;
+  const exact = inputHook(swarm, { text: '@dev inceler misin' }, hookCtx);
+  expect(exact).toEqual({ handled: true });
+  expect(sent.slice(deliveries)).toEqual(['dev:private']);
+
+  // One-keystroke typo: blocked, live suggestion offered, draft kept verbatim.
+  const typo = inputHook(swarm, { text: '@dv inceler misin' } as never, hookCtx);
+  expect(typo).toEqual({ handled: true });
+  expect(warnings.at(-1)).toContain('@dev');
+  expect(drafts.at(-1)).toBe('@dv inceler misin');
+
+  // Equally close names: blocked, neither auto-picked, both listed.
+  const ambiguous = inputHook(swarm, { text: '@xlfa durum' } as never, hookCtx);
+  expect(ambiguous).toEqual({ handled: true });
+  expect(warnings.at(-1)).toContain('@alfa');
+  expect(warnings.at(-1)).toContain('@ulfa');
+  expect(drafts.at(-1)).toBe('@xlfa durum');
+
+  // Retired member: blocked with no recipient suggestion.
+  const retired = inputHook(swarm, { text: '@scout durum' } as never, hookCtx);
+  expect(retired).toEqual({ handled: true });
+  expect(warnings.at(-1)).not.toContain('@alfa');
+  expect(warnings.at(-1)).not.toContain('@ulfa');
+  expect(drafts.at(-1)).toBe('@scout durum');
+
+  // No blocked submission opened a private turn; public wakes are pre-existing behavior.
+  expect(sent.filter(entry => entry.endsWith(':private'))).toEqual(['dev:private']);
+  expect(board.posts.length).toBe(posts);
+
+  // An existing file with the same name keeps the ordinary chat path (not handled).
+  const { writeFileSync } = await import('node:fs');
+  writeFileSync(`${hookCtx.cwd}/code`, '');
+  expect(inputHook(swarm, { text: '@code bak' } as never, hookCtx)).toBeUndefined();
+
+  // Without an active team the hook never intervenes.
+  expect(inputHook(undefined, { text: '@dv x' } as never, hookCtx)).toBeUndefined();
+
+  // The coordinator row exists on the board but can never receive a private turn.
+  expect([...board.members.keys()]).toContain('coordinator');
+  expect(liveRecipients(board.members.values())).not.toContain('coordinator');
+  expect(warnings.some(text => text.includes('@coordinator'))).toBe(false);
+}, 20000);

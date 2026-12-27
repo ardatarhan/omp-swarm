@@ -209,6 +209,26 @@ test('initial and live snapshots omit private state, commands, old posts and pat
   expect((await next()).meta.stopped).toBe(true);
 });
 
+test('web member snapshot exposes reported token totals and active cooldowns without private fields or expired limits', async () => {
+  const { board, url, update } = await setup();
+  const qa = board.members.get('qa')!;
+  board.update({ ...qa, tokens: { 'p/two': 30, 'p/one': 120 }, limit: { kind: 'busy', model: 'p/one', until: Date.now() + 60_000 } });
+  const dev = board.members.get('dev')!;
+  board.update({ ...dev, limit: { kind: 'quota', model: 'p/old', until: Date.now() - 1000 } });
+  update();
+  const next = await subscribe(url);
+  const data = await next();
+  const qaView = data.members.find((m: { name: string }) => m.name === 'qa');
+  const devView = data.members.find((m: { name: string }) => m.name === 'dev');
+  expect(qaView.tokens).toEqual({ 'p/one': 120, 'p/two': 30 });
+  expect(qaView.limit).toMatchObject({ kind: 'busy', model: 'p/one' });
+  expect(qaView.limit.remainingSeconds).toBeGreaterThan(0);
+  expect(qaView.limit.remainingSeconds).toBeLessThanOrEqual(60);
+  expect(devView.tokens).toBeUndefined();
+  expect(devView.limit).toBeUndefined();
+  expect(JSON.stringify(data)).not.toMatch(/-marker|PRIVATE/);
+});
+
 test('a fractional narration stays visible only for the current post sequence', async () => {
   const { board, url, update } = await setup();
   board.post('qa', '@dev Denetim başladı');
@@ -319,4 +339,21 @@ test('preferred URL survives reload, falls back on occupied ports and rejects we
     expect(sanitized.token).toMatch(/^[a-f0-9]{48}$/);
     expect((await fetch(sanitized.url)).status).toBe(200);
   }
+});
+
+test('web member snapshot shows generic interrupted flag without checkpoint or private details and omits it when cleared', async () => {
+  const { board, url, update } = await setup();
+  const qa = board.members.get('qa')!;
+  board.update({ ...qa, interrupted: true });
+  board.history.set('qa', [{ role: 'user', content: 'PRIVATE-SECRET-XYZ', timestamp: 1, swarmPrivate: true } as never]);
+  update();
+  const next = await subscribe(url);
+  const data = await next();
+  const row = data.members.find((m: { name: string }) => m.name === 'qa');
+  expect(row.interrupted).toBe(true);
+  expect(JSON.stringify(data)).not.toContain('PRIVATE-SECRET-XYZ');
+  board.update({ ...board.members.get('qa')!, interrupted: false });
+  update();
+  const data2 = await next();
+  expect(data2.members.find((m: { name: string }) => m.name === 'qa').interrupted).toBe(false);
 });

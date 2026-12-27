@@ -1,6 +1,205 @@
-import { expect, test } from 'bun:test';
-import { parse, address, completions, toolDelta } from '../src/commands.ts';
+import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, expect, test } from 'bun:test';
+import {
+  addresseeStatus, addresseeVerdict, address, applyMemberName, completions,
+  liveRecipients, memberNameItems, memberToken, parse, toolDelta,
+} from '../src/commands.ts';
 import { resolveLanguage } from '../src/language.ts';
+import { wrapAutocompleteProvider } from '../src/composer.ts';
+
+// Host-shaped provider stub: records delegation, serves a unified mention snapshot.
+function baseProvider(overrides: Record<string, unknown> = {}) {
+  const calls: string[] = [];
+  const hostRow = { value: 'code/', label: 'code/', insertText: '@code/', category: 'files', tier: 0, pickerItem: { id: 'host:code', label: 'code/' } };
+  const snapshot = {
+    items: [hostRow],
+    prefix: '@',
+    query: { query: 'co' },
+    hasAsyncPending: false,
+    mention: { scopes: [], typed: 'co', columns: [], pickerItems: [hostRow.pickerItem], order: [hostRow.pickerItem.id], loading: false, query: 'co', prefix: '@', trigger: '@' },
+  };
+  const base = {
+    getInlineHint: (lines: string[], line: number, col: number) => { calls.push('getInlineHint'); return null; },
+    warmMentions: () => { calls.push('warmMentions'); },
+    trySyncMentionCompletion: () => snapshot,
+    getMentionSuggestions: () => Promise.resolve(snapshot),
+    applyMentionCompletion: (lines: string[], line: number, col: number, item: { value: string }, prefix: string) => { calls.push(`apply:${item.value}`); return { lines, cursorLine: line, cursorCol: col }; },
+    getSuggestions: () => Promise.resolve(null),
+    applyCompletion: (lines: string[], line: number, col: number, item: { value: string }, prefix: string) => { calls.push(`plain:${item.value}`); return { lines, cursorLine: line, cursorCol: col }; },
+    ...overrides,
+  } as never;
+  return { base, calls, snapshot, hostRow };
+}
+
+const names = () => ['coder'];
+
+test('wrapper delegates optional host methods and keeps absent ones absent', () => {
+  const { base, calls } = baseProvider();
+  const wrapped = wrapAutocompleteProvider(base, names);
+  expect(wrapped.getInlineHint?.(['@'], 0, 1)).toBeNull();
+  wrapped.warmMentions?.();
+  expect(calls).toEqual(['getInlineHint', 'warmMentions']);
+  expect(typeof wrapped.trySyncMentionCompletion).toBe('function');
+  expect(wrapped.trySyncModelMentionCompletion).toBeUndefined();
+  expect(wrapped.trySyncInlineReplace).toBeUndefined();
+});
+
+test('with no live team every path returns the base result unchanged', async () => {
+  const { base, snapshot } = baseProvider();
+  const wrapped = wrapAutocompleteProvider(base, () => undefined);
+  expect(wrapped.trySyncMentionCompletion?.([], 0, 0)).toBe(snapshot);
+  expect(await wrapped.getMentionSuggestions?.([], 0, 0)).toBe(snapshot);
+  expect(await wrapped.getSuggestions(['@'], 0, 1)).toBeNull();
+});
+
+test('unified mention snapshots gain member rows after host rows, in items and palette order', () => {
+  const { base, snapshot } = baseProvider();
+  const wrapped = wrapAutocompleteProvider(base, names);
+  const merged = wrapped.trySyncMentionCompletion?.(['@co'], 0, 3) as {
+    items: { value: string }[];
+    mention: { pickerItems: { id: string }[]; order: string[] };
+  };
+  expect(merged).not.toBe(snapshot);
+  expect(merged.items.map((item: { value: string }) => item.value)).toEqual(['code/', 'coder']);
+  expect(merged.mention.pickerItems.map((item: { id: string }) => item.id)).toEqual(['host:code', 'omp-swarm:coder']);
+  expect(merged.mention.order).toEqual(['host:code', 'omp-swarm:coder']);
+  // Filtering follows the typed query: only `coder` matches `co`.
+  expect(merged.items).toHaveLength(2);
+});
+
+test('a null host snapshot still yields member rows', () => {
+  const { base } = baseProvider({ trySyncMentionCompletion: () => null });
+  const wrapped = wrapAutocompleteProvider(base, names);
+  const merged = wrapped.trySyncMentionCompletion?.(['@co'], 0, 3) as {
+    items: { value: string }[];
+    mention: { pickerItems: { id: string }[]; order: string[] };
+  };
+  expect(merged?.items.map((item: { value: string }) => item.value)).toEqual(['coder']);
+  expect(merged.mention.order).toEqual(['omp-swarm:coder']);
+  // No candidate matches the token: the popup stays empty rather than listing everyone.
+  const nothing = wrapped.trySyncMentionCompletion?.(['@zz'], 0, 3);
+  expect(nothing).toBeNull();
+});
+
+test('member mention rows apply as `@name `; host rows go back to base', () => {
+  const { base, calls } = baseProvider();
+  const wrapped = wrapAutocompleteProvider(base, names);
+  const { memberMentionRow } = require('../src/commands.ts');
+  const row = memberMentionRow('coder');
+  const applied = wrapped.applyMentionCompletion?.(['@co x'], 0, 3, row, '@co');
+  expect(applied).toEqual({ lines: ['@coder  x'], cursorLine: 0, cursorCol: 7 });
+  const hostApplied = wrapped.applyMentionCompletion?.(['@co x'], 0, 3, { value: 'code/' }, '@co');
+  expect(hostApplied).toEqual({ lines: ['@co x'], cursorLine: 0, cursorCol: 3 });
+  expect(calls).toEqual(['apply:code/']);
+});
+
+test('plain suggestion lists gain member rows; unified partials are left alone', async () => {
+  const { base } = baseProvider({
+    getSuggestions: () => Promise.resolve({ items: [{ value: 'codex', label: 'codex', icon: 'file' }], prefix: '@co' }),
+  });
+  const wrapped = wrapAutocompleteProvider(base, names);
+  const merged = await wrapped.getSuggestions(['@co'], 0, 3)!;
+  expect(merged?.items.map((item: { value: string }) => item.value)).toEqual(['codex', 'coder']);
+  // Applied through the plain path: member pick writes `@coder `, host pick defers to base.
+  const hostDone = wrapped.applyCompletion?.(['@co'], 0, 3, { value: 'codex', label: 'codex', icon: 'file' }, '@co');
+  expect(hostDone).toEqual({ lines: ['@co'], cursorLine: 0, cursorCol: 3 });
+  const memberDone = wrapped.applyCompletion?.(['@co'], 0, 3, { value: 'coder', label: '@coder', icon: '@' }, '@co');
+  expect(memberDone).toEqual({ lines: ['@coder '], cursorLine: 0, cursorCol: 7 });
+});
+
+test('the previous wrapper lost host mention methods; the new one keeps them', () => {
+  const { base } = baseProvider();
+  // Mirrors the pre-#53 wireComposer: only the two required methods survive.
+  const legacy: Record<string, unknown> = {
+    getSuggestions: (base as { getSuggestions?: unknown }).getSuggestions,
+    applyCompletion: (base as { applyCompletion?: unknown }).applyCompletion,
+  };
+  expect(legacy).not.toHaveProperty('trySyncMentionCompletion');
+  const wrapped = wrapAutocompleteProvider(base, names);
+  expect(wrapped).toHaveProperty('trySyncMentionCompletion');
+  expect(wrapped).toHaveProperty('getMentionSuggestions');
+  expect(wrapped).toHaveProperty('applyMentionCompletion');
+  expect(wrapped).toHaveProperty('warmMentions');
+});
+
+const team = [
+  { name: 'coder', state: 'working' },
+  { name: 'coder-2', state: 'waiting' },
+  { name: 'ui-1', state: 'paused' },
+  { name: 'scout', state: 'killed' },
+  { name: 'monitor', state: 'working' },
+];
+
+afterAll(async () => {
+  if (scratch) await rm(scratch, { recursive: true, force: true });
+});
+
+let scratch: string | undefined;
+
+test('only current workers are completion candidates and recipients', () => {
+  expect(liveRecipients(team)).toEqual(['coder', 'coder-2']);
+});
+
+test('exact matches deliver; observers and paused members keep the existing path', () => {
+  expect(addresseeStatus('coder', team)).toEqual({ kind: 'member' });
+  expect(addresseeStatus('monitor', team)).toEqual({ kind: 'member' });
+  expect(addresseeStatus('ui-1', team)).toEqual({ kind: 'member' });
+});
+
+test('retired members are blocked without a recipient suggestion', () => {
+  expect(addresseeStatus('scout', team)).toEqual({ kind: 'retired' });
+});
+
+test('a clear typo suggests the one live member; retired and observer names are never suggested', () => {
+  expect(addresseeStatus('code', team)).toEqual({ kind: 'typo', suggestion: 'coder' });
+  expect(addresseeStatus('coder-1', team)).toEqual({ kind: 'typo', suggestion: 'coder-2' });
+  // A slip toward the retired name stays blocked, but never proposes it as a recipient.
+  const retiredOnly = [{ name: 'scout', state: 'killed' }];
+  expect(addresseeStatus('scoutt', retiredOnly)).toEqual({ kind: 'unknown' });
+});
+
+test('equally close names are ambiguous and never auto-picked', () => {
+  const pair = [{ name: 'aa', state: 'working' }, { name: 'ac', state: 'working' }];
+  expect(addresseeStatus('ab', pair)).toEqual({ kind: 'ambiguous', candidates: ['aa', 'ac'] });
+});
+
+test('unrelated unknown names keep the ordinary chat path', () => {
+  expect(addresseeStatus('api', team)).toEqual({ kind: 'unknown' });
+});
+
+test('an existing file or folder with the same name passes through as a path', async () => {
+  scratch = await mkdtemp(join(tmpdir(), 'omp-address-'));
+  await mkdir(join(scratch, 'code'));
+  expect(addresseeVerdict('code', team, scratch)).toEqual({ kind: 'unknown' });
+  expect(addresseeVerdict('coder', team, scratch)).toEqual({ kind: 'member' });
+});
+
+test('resume subcommand parses optional worker name without taking goal text or completions', () => {
+  expect(parse('resume')).toEqual({ action: 'resume', name: undefined });
+  expect(parse('resume dev')).toEqual({ action: 'resume', name: 'dev' });
+  expect(parse('RESUME  Dev')).toEqual({ action: 'resume', name: 'dev' });
+  // Extra words stay a goal, and `resume` is offered among the subcommand completions.
+  expect(parse('resume the login work')).toEqual({ action: 'start', goal: 'resume the login work' });
+  expect(completions('res')?.map(item => item.value)).toContain('resume');
+});
+
+test('member completion recognizes only a whole leading token', () => {
+  expect(memberToken('@ui')).toBe('ui');
+  expect(memberToken('@')).toBe('');
+  expect(memberToken('@ui-1 ilk görev')).toBeUndefined();
+  expect(memberToken('@src/index.ts')).toBeUndefined();
+  expect(memberToken('mail@ui')).toBeUndefined();
+});
+
+test('member rows are prefix-filtered, labeled and applied with room for the body', () => {
+  expect(memberNameItems('', ['coder', 'coder-2', 'monitor']).map(item => item.label)).toEqual(['@coder', '@coder-2', '@monitor']);
+  expect(memberNameItems('cod', ['coder', 'coder-2', 'monitor']).map(item => item.value)).toEqual(['coder', 'coder-2']);
+  expect(memberNameItems('mon', ['coder', 'coder-2'])).toEqual([]);
+  const applied = applyMemberName('coder');
+  expect(applied).toEqual({ line: '@coder ', cursorCol: 7 });
+});
 
 test('auto recognizes short Turkish goals without reading English contractions as Turkish words', () => {
   expect(resolveLanguage('auto', 'Forma bak')).toBe('tr');

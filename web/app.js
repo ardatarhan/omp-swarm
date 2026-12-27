@@ -129,7 +129,7 @@ function renderTeam(members) {
   filter.replaceChildren(new Option(t('Tüm üyeler', 'All members'), ''), ...members.map(m => new Option(`@${m.name}`, m.name)));
   if (colors.has(previous)) filter.value = previous;
   $('count-team').textContent = members.length;
-  $('team').replaceChildren(...members.map(({ name, state, stage, group, observer }) => {
+  $('team').replaceChildren(...members.map(({ name, state, stage, group, observer, tokens, limit, interrupted }) => {
     const row = memberButton(name, 'item');
     const text = el('span', 'text');
     const task = current.view.workstreams.find(w => w.owners.includes(name));
@@ -137,6 +137,16 @@ function renderTeam(members) {
       el('span', 'seq', ` · ${states[state]}${group ? ' · @' + group : ''}`));
     if (task) text.append(el('span', `stage ${stage}`, ` · ${t('Görev', 'Task')}: ${task.title} (${states[stage]})`));
     if (observer) text.append(el('span', 'seq', t(' · Gözlemci', ' · Observer')));
+    if (interrupted) text.append(el('span', 'seq', ' · ' + t('kesildi', 'interrupted')));
+    const usage = tokens && Object.keys(tokens).length
+      ? Object.entries(tokens).sort(([a], [b]) => a.localeCompare(b)).map(([model, n]) => `${model} ${n}`).join(', ')
+      : t('bilinmiyor', 'unknown');
+    text.append(el('span', 'seq', ` · ${t('Bildirilen token', 'Reported tokens')}: ${usage}`));
+    if (limit) {
+      const label = limit.kind === 'quota' ? t('Kota doldu', 'Quota exhausted') : t('Geçici bekleme', 'Temporary wait');
+      const left = limit.remainingSeconds !== undefined ? ` · ${limit.remainingSeconds}${t(' sn', 's')}` : '';
+      text.append(el('span', 'seq', ` · ${label} (${limit.model})${left}`));
+    }
     row.append(avatar(name), text);
     return row;
   }));

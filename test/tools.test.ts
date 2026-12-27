@@ -98,7 +98,7 @@ test('monitor and narrator cannot impersonate a worker or each other through dir
   for (const [tools, forbidden] of [
     [monitor, ['publish_overview', 'read_overview']], [narrator, ['post_to_board']],
   ] as const) {
-    for (const name of [...forbidden, 'swarm', 'checkpoint', 'bash', 'eval', 'write']) {
+    for (const name of [...forbidden, 'swarm', 'checkpoint', 'bash', 'eval', 'write', 'record_test_evidence']) {
       expect(tools.some(t => t.name === name)).toBe(false);
     }
   }
@@ -107,6 +107,17 @@ test('monitor and narrator cannot impersonate a worker or each other through dir
   await expect(call(narrator, 'publish_overview', { running_summary: 'ok', as_of_seq: -1 })).rejects.toThrow(/as_of_seq/);
   await expect(call(narrator, 'publish_overview', { running_summary: 'a'.repeat(241), as_of_seq: 1 })).rejects.toThrow(/running_summary/);
   await expect(call(narrator, 'swarm_wait', { calls: [{ name: 'bash' }] })).rejects.toThrow(/calls/);
+});
+
+test('record_test_evidence is available to workers only and passes command, exit code and note through invoke', async () => {
+  const calls: { name: string; args: Record<string, unknown> }[] = [];
+  const tools = workerTools(pi, 'worker', async (name, args) => { calls.push({ name, args }); return 'recorded'; });
+  expect(tools.some(t => t.name === 'record_test_evidence')).toBe(true);
+  const res = await call(tools, 'record_test_evidence', { command: 'bun test', exitCode: 0 });
+  expect(res.content[0]).toMatchObject({ type: 'text', text: 'recorded' });
+  expect(calls).toEqual([{ name: 'record_test_evidence', args: { command: 'bun test', exitCode: 0 } }]);
+  await expect(call(tools, 'record_test_evidence', { command: '  ', exitCode: 0 })).rejects.toThrow(/command/);
+  await expect(call(tools, 'record_test_evidence', { command: 'bun test', exitCode: 0, note: 'no notes' })).rejects.toThrow();
 });
 
 test('a final post delivers status and wait together; only a saved checkpoint anchors history', async () => {

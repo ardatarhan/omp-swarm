@@ -5,7 +5,8 @@ import { stripControl } from '@oh-my-pi/pi-tui/text/sanitize';
 import { truncate, wrap } from '@oh-my-pi/pi-tui/text/width';
 import type { Board, BoardEvent, Member } from './board.ts';
 import { t, type Language } from './language.ts';
-import { currentAssignment } from './overview.ts';
+import { currentAssignment, interruptedText, limitStatusText, reportedTokensText } from './overview.ts';
+import { lastCheckpoint } from './resume.ts';
 
 // Sanitize before applying our own styles, including when text came from Git.
 export function clean(text: string) {
@@ -172,6 +173,16 @@ export class AgentDetail {
     paragraph(clean((member && currentAssignment(this.board, member)) || t(lang, 'Kayıtlı atama yok.', 'No assignment recorded.')));
     if (member?.paths?.length) paragraph(`${t(lang, 'Dosyalar', 'Files')}: ${flat(member.paths.join(', '))}`);
     if (member?.activity) paragraph(clean(member.activity));
+    if (member?.interrupted) {
+      paragraph(interruptedText(lang));
+      const anchor = lastCheckpoint(this.board, member.name);
+      if (anchor) paragraph(`${t(lang, 'Son checkpoint: ', 'Last checkpoint: ')}${flat(anchor.name)} — ${clean(anchor.summary).slice(0, 600)}`);
+    }
+    if (member) {
+      paragraph(clean(reportedTokensText(member.tokens, lang)));
+      const limitText = limitStatusText(member.limit, lang);
+      if (limitText) paragraph(clean(limitText));
+    }
     if (member?.error) paragraph(paint('red', clean(member.error)));
     rows.push({ text: paint('gold', t(lang, 'Araçlar', 'Tools')) });
     const granted = this.grants?.(this.name);

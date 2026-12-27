@@ -1,4 +1,5 @@
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import type { EvidenceRecord } from "./evidence.ts";
 import { type Compaction, summaryMessage } from "./context.ts";
 import { resolveLanguage, type LanguageMode } from "./language.ts";
 
@@ -32,6 +33,12 @@ export type Member = {
   delivered?: number[];
   started: number;
   activity: string;
+  /** Non-direct reported token totals per model; absent until any usage is reported. */
+  tokens?: Record<string, number>;
+  /** Derived on session restore when the worker's last journaled state was working. */
+  interrupted?: boolean;
+  /** Public model cooldown snapshot; busy/quota cooldowns expire at `until`. */
+  limit?: { kind: 'quota' | 'busy'; model: string; until?: number };
 };
 export type Post = {
   id: number;
@@ -59,6 +66,7 @@ export type BoardEvent =
   | { type: "compact"; name: string; compaction: Compaction }
   | { type: "title"; title: string }
   | { type: "dispatch"; state: "pending" | "warned"; goal?: string }
+  | { type: "evidence"; evidence?: EvidenceRecord }
   | { type: "complete" | "resume" | "finish" };
 
 export function observer(name: string) {
@@ -102,6 +110,7 @@ export class Board {
   languageMode: LanguageMode = "auto";
   get language() { return resolveLanguage(this.languageMode, this.goal); }
   taskAfter = 0;
+  evidence: EvidenceRecord[] = [];
   /** Posts each member has read from the board since its last delivery. */
   shown = new Map<string, Set<number>>();
   done = false;
@@ -139,6 +148,7 @@ export class Board {
         this.dispatch = "pending";
         this.members.clear();
         this.posts = [];
+        this.evidence = [];
         this.shown.clear();
         this.history.clear();
         this.compactions.clear();
@@ -177,6 +187,10 @@ export class Board {
       }
       case "compact":
         this.compactions.set(event.name, event.compaction);
+        break;
+      case "evidence":
+        if (!event.evidence) this.evidence = [];
+        else this.evidence = [...this.evidence.filter(item => item.command !== event.evidence!.command), event.evidence];
         break;
       case "complete":
         this.completed = true;

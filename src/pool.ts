@@ -1,11 +1,12 @@
 import { readFileSync } from 'node:fs';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { AgentMessage } from '@oh-my-pi/pi-agent-core';
 import type { AssistantMessage, UserMessage } from '@oh-my-pi/pi-ai';
 import type { CustomTool } from '@oh-my-pi/pi-coding-agent';
 import { codemodeTool } from './codemode.ts';
 import { externalTools } from './external.ts';
 import { Board, formatPost, observer, type Member, type Post, type Stage } from './board.ts';
-import { canonical, Claims } from './claims.ts';
+import { canonical, Claims, type ClaimBlocker } from './claims.ts';
 import { leastUsed, loadConfig, roleConfig } from './config.ts';
 import { anchorOf, checkpoint, CheckpointReminder, contextTokens, isOverflow, needsCheckpointCompaction, recoverOverflow, thin } from './context.ts';
 import { allowed, openWorker, turnActivity, type Worker } from './host.ts';
@@ -120,6 +121,9 @@ class Job {
   private readonly budget = new OverflowBudget();
   private alerted = false;
   private activity: Activity = 'queued';
+  private claimBlock?: ClaimBlocker;
+  private limitTimer?: ReturnType<typeof setTimeout>;
+  private readonly countedUsage = new WeakSet<object>();
   private reason = failed;
   private privateLeaf?: string | null;
 
@@ -177,7 +181,15 @@ class Job {
 
   private activityText() {
     const { language } = this.swarm.board;
-    if (this.activity === 'queued') return t(language, 'Sırada', 'Queued');
+    if (this.activity === 'queued') {
+      if (!this.claimBlock) return t(language, 'Sırada', 'Queued');
+      const scope = this.claimBlock.scope === 'repo' ? t(language, 'tüm repo', 'entire repo')
+        : this.claimBlock.scope === 'other' ? t(language, 'çakışan kapsam', 'conflicting scope')
+        : this.claimBlock.path!;
+      return this.claimBlock.active
+        ? t(language, `${this.claimBlock.owner} şu an yazıyor (${scope})`, `${this.claimBlock.owner} is writing now (${scope})`)
+        : t(language, `${this.claimBlock.owner} sırada önde bekliyor (${scope})`, `${this.claimBlock.owner} is waiting ahead in queue (${scope})`);
+    }
     if (typeof this.activity === 'object') {
       return `${t(language, 'Sağlayıcı bekleniyor', 'Waiting for provider')}: ${this.activity.waitSeconds} s`;
     }
@@ -194,6 +206,34 @@ class Job {
     this.activity = activity;
     this.m.activity = this.activityText();
     this.swarm.board.update(this.m);
+  }
+
+  private reportUsage(usage: AssistantMessage['usage'], direct: boolean) {
+    if (direct || !this.live || typeof usage !== 'object' || !usage || this.countedUsage.has(usage)) return;
+    const tokens = [usage.input, usage.output, usage.cacheRead, usage.cacheWrite]
+      .reduce<number>((sum, n) => sum + (Number.isFinite(n) && n > 0 ? n : 0), 0);
+    // Unreported (all-zero) usage must stay absent so surfaces render "bilinmiyor", never 0.
+    if (!tokens) return;
+    this.countedUsage.add(usage);
+    const current = this.worker?.session.model;
+    const model = current ? `${current.provider}/${current.id}` : this.m.model;
+    this.m.tokens = { ...this.m.tokens, [model]: (this.m.tokens?.[model] ?? 0) + tokens };
+    // Live views only; settled()'s existing end-of-turn member update writes the snapshot to the journal.
+    this.swarm.board.refresh();
+  }
+
+  /** One-shot (non-recurring) expiry check that reuses board.refresh() for idle UI and web SSE updates. */
+  private watchLimitExpiry() {
+    if (this.limitTimer) clearTimeout(this.limitTimer);
+    this.limitTimer = undefined;
+    const until = this.m.limit?.until;
+    if (!this.live || until === undefined) return;
+    this.limitTimer = setTimeout(() => {
+      this.limitTimer = undefined;
+      if (this.m.limit?.until !== undefined && this.m.limit.until <= Date.now()) this.m.limit = undefined;
+      this.swarm.board.refresh();
+    }, Math.max(1, until - Date.now() + 1));
+    this.limitTimer.unref();
   }
 
   private working() {
@@ -223,6 +263,7 @@ class Job {
     this.settled();
   }
 
+
   close(): Promise<void> {
     if (this.closing) return this.closing;
     this.stop.abort();
@@ -231,6 +272,8 @@ class Job {
   }
 
   private async shutdown() {
+    if (this.limitTimer) clearTimeout(this.limitTimer);
+    this.limitTimer = undefined;
     await Promise.all([this.box.close(), this.worker?.close(), this.hub?.promise]);
     for (const release of this.cleanup) release();
   }
@@ -275,7 +318,18 @@ class Job {
     const { find, available, choose } = this.modelChoices();
     if (!available(m.model) || this.limits.isExhausted(m.model)) {
       const next = this.limits.fallback(m.model, m.models, available, choose);
-      if (!next) throw new Error(`${t(language(), 'İşçi modeli kullanılamıyor', 'Unavailable worker model')}: ${m.model}`);
+      if (!next) {
+        const cooldown = this.limits.cooldown(m.model);
+        const kind = cooldown?.kind ?? this.limits.exhausted(m.model);
+        if (kind === 'quota' || kind === 'busy') {
+          this.reason = limitReasons[kind];
+          if (this.mail?.kind !== 'private' && this.worker?.direct !== true) {
+            m.limit = { kind, model: m.model, until: cooldown?.until };
+            this.watchLimitExpiry();
+          }
+        }
+        throw new Error(`${t(language(), 'İşçi modeli kullanılamıyor', 'Unavailable worker model')}: ${m.model}`);
+      }
       m.model = next;
       swarm.board.update(m);
     }
@@ -294,6 +348,7 @@ class Job {
       onOperator: text => this.steer(text, true),
       onPeer: (text, from) => this.steer(`From ${from}: ${text}`, false),
       onMessage: (message, direct) => this.message(message, direct),
+      onUsage: (usage, direct) => this.reportUsage(usage, direct),
       onError: (error, direct) => {
         if (this.hub) this.hub.error = error;
         else if (!this.mail) this.pause(error, direct);
@@ -336,9 +391,32 @@ class Job {
     }), session.agent.addBeforeModelCallHook(async (signal, context) => {
       if (!this.live || this.parked) return;
       this.budget.beforeRequest();
+      let waited = false;
+      let holdLimit: Member['limit'];
+      let previousLimit: Member['limit'];
       await this.limits.wait(session.model!.provider, 0, signal, ms => {
-        if (this.live) this.setActivity({ waitSeconds: Math.ceil(ms / 1000) });
+        waited = true;
+        if (this.live) {
+          if (worker.direct !== true) {
+            if (!holdLimit) {
+              previousLimit = this.m.limit;
+              holdLimit = { kind: 'busy', model: `${session.model!.provider}/${session.model!.id}`, until: 0 };
+            }
+            holdLimit.until = Date.now() + ms;
+            this.m.limit = holdLimit;
+            this.watchLimitExpiry();
+          }
+          this.setActivity({ waitSeconds: Math.ceil(ms / 1000) });
+        }
       });
+      if (waited && this.live && !signal?.aborted) {
+        // Lift only the temporary-wait record this hold wrote, never another model's standing quota limit.
+        if (holdLimit && this.m.limit === holdLimit) {
+          this.m.limit = previousLimit;
+          this.watchLimitExpiry();
+        }
+        this.setActivity(worker.direct ? 'private' : 'working');
+      }
       if (!this.live || this.parked || worker.direct !== false) return;
       const aside = this.aside;
       if (aside) {
@@ -402,11 +480,36 @@ class Job {
     };
     try {
       if (m.integrator == null && ['edit', 'write', 'bash'].some(name => this.worker!.permits(name))) {
-        const paths = await Promise.all((m.paths ?? []).map(path => canonical(m.cwd, path)));
-        release = await this.claims.acquire(paths, signal);
+        const declared = m.paths ?? [];
+        const paths = await Promise.all(declared.map(path => canonical(m.cwd, path)));
+        const rootKey = await canonical(m.cwd, '.');
+        // Only repo-relative display labels leave this process; canonical keys stay absolute and private.
+        const labels = declared.map((path, index) => {
+          if (!relative(resolve(m.cwd), resolve(m.cwd, path)) || paths[index] === rootKey) return '';
+          const rel = relative(resolve(m.cwd), resolve(m.cwd, path));
+          return isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`) ? undefined : rel.split(sep).join('/');
+        });
+        try {
+          release = await this.claims.acquire(paths, signal, {
+            owner: m.name,
+            labels,
+            onBlock: blocker => {
+              this.claimBlock = blocker;
+              // A back-to-back queued turn keeps state='working' and may inherit 'working' or provider wait activity.
+              if (blocker) this.activity = 'queued';
+              if (this.live && this.m.state === 'working') {
+                this.m.activity = this.activityText();
+                this.swarm.board.update(this.m);
+              }
+            },
+          });
+        } finally {
+          this.claimBlock = undefined;
+        }
       }
       signal.throwIfAborted();
       if (!this.live) throw new Error('Worker closed');
+      if (m.limit?.until !== undefined && m.limit.until <= Date.now()) m.limit = undefined;
       if (this.limits.isExhausted(m.model)) {
         const { find, available, choose } = this.modelChoices();
         const next = this.limits.fallback(m.model, m.models, available, choose);
@@ -495,6 +598,10 @@ class Job {
         return `Posted #${post.id}`;
       }
       case 'checkpoint': return checkpoint(board.history.get(m.name) ?? [], args, board.language).content[0].text;
+      case 'record_test_evidence': {
+        if (direct || observer(m.name)) throw new Error('Private turn or observer: cannot record test evidence');
+        return swarm.recordEvidence(m.name, args as { command: string; exitCode: number });
+      }
       case 'swarm_wait': this.park(); return 'Waiting for a mention.';
       case 'read_overview': {
         const { plan, view } = swarm.overview();
@@ -528,6 +635,11 @@ class Job {
     if (!this.live || this.m.state === 'paused') throw new Error('Inactive worker');
     if (mail.kind === 'public' && this.seen(mail.post)) return;
     this.mail = mail;
+    const wasInterrupted = this.m.interrupted === true;
+    if (wasInterrupted) {
+      this.m.interrupted = false;
+      this.swarm.board.update(this.m);
+    }
     this.resetTurn();
     try {
       const { m } = this;
@@ -602,12 +714,18 @@ class Job {
         const decision = limits.recover(m.model, m.models, available, last?.stopReason === 'error' ? last : error, choose, swarm.board.language);
         // Switching models may still fail after a language change. Localize when publishing.
         this.reason = limitReasons[decision.kind ?? 'error'];
+        if (!direct && (decision.kind === 'quota' || decision.kind === 'busy')) {
+          m.limit = { kind: decision.kind, model: m.model, until: limits.cooldown(m.model)?.until };
+          this.watchLimitExpiry();
+          swarm.board.update(m);
+        }
         if (!decision.next) throw failure ?? new Error(error);
         continuation(session, this.contextWindow);
         await session.setModelTemporary(find(decision.next)!, m.level);
         signal.throwIfAborted();
         if (!this.live) return;
         m.model = decision.next;
+        if (m.limit && m.limit.model !== m.model) m.limit = undefined;
         swarm.board.update(m);
         last = await attempt();
       }

@@ -55,14 +55,25 @@ export function conflict(a: string[], b: string[]): boolean {
   return !a.length || !b.length || a.some(x => b.some(y => contains(x, y) || contains(y, x)));
 }
 
-type Reservation = { paths: string[]; start?: () => void };
+export type ClaimBlocker = { owner: string; active: boolean; scope: 'repo' | 'path' | 'other'; path?: string };
+
+type Reservation = {
+  paths: string[];
+  owner: string;
+  labels: (string | undefined)[];
+  onBlock?: (blocker: ClaimBlocker | undefined) => void;
+  blockedKey?: string;
+  start?: () => void;
+};
 
 export class Claims {
   // Active and waiting reservations keep their arrival order. A later grant can
   // never overlap an earlier waiter, so only earlier entries can block a start.
   private readonly queue = new Set<Reservation>();
 
-  acquire(paths: string[], signal: AbortSignal): Promise<() => void> {
+  acquire(paths: string[], signal: AbortSignal, options: {
+    owner?: string; labels?: (string | undefined)[]; onBlock?: (blocker: ClaimBlocker | undefined) => void;
+  } = {}): Promise<() => void> {
     if (signal.aborted) return Promise.reject(signal.reason);
     const { promise, resolve, reject } = Promise.withResolvers<() => void>();
     const release = () => {
@@ -74,15 +85,20 @@ export class Claims {
     };
     const entry: Reservation = {
       paths: paths.slice(),
+      owner: options.owner ?? '',
+      labels: options.labels?.slice() ?? [],
+      onBlock: options.onBlock,
       start: () => {
         signal.removeEventListener('abort', cancel);
         // Another abort listener on this signal may already be advancing the queue.
         if (signal.aborted) {
           this.queue.delete(entry);
+          this.report(entry, undefined);
           reject(signal.reason);
           return;
         }
         entry.start = undefined;
+        this.report(entry, undefined);
         resolve(release);
       },
     };
@@ -90,6 +106,13 @@ export class Claims {
     this.queue.add(entry);
     this.advance();
     return promise;
+  }
+
+  private report(entry: Reservation, blocker: ClaimBlocker | undefined) {
+    const key = blocker ? `${blocker.owner}\u0000${blocker.active}\u0000${blocker.scope}\u0000${blocker.path ?? ''}` : '';
+    if ((entry.blockedKey ?? '') === key) return;
+    entry.blockedKey = key;
+    entry.onBlock?.(blocker);
   }
 
   private advance() {
@@ -100,6 +123,24 @@ export class Claims {
         if (conflict(earlier.paths, entry.paths)) continue next;
       }
       entry.start();
+    }
+    waiter: for (const entry of this.queue) {
+      if (!entry.start || !entry.onBlock) continue;
+      for (const earlier of this.queue) {
+        if (earlier === entry) break;
+        if (!conflict(earlier.paths, entry.paths)) continue;
+        const index = earlier.labels.length
+          ? earlier.paths.findIndex(path => conflict([path], entry.paths)) : -1;
+        const label = index >= 0 ? earlier.labels[index] : undefined;
+        this.report(entry, {
+          owner: earlier.owner,
+          active: !earlier.start,
+          scope: !earlier.paths.length || label === '' ? 'repo' : label === undefined ? 'other' : 'path',
+          path: label || undefined,
+        });
+        continue waiter;
+      }
+      this.report(entry, undefined);
     }
   }
 }

@@ -6,7 +6,7 @@ import { beeFrameMs, beeName, beeSprite, graphicsSupported } from './bees.ts';
 import { observer, type Board, type Member, type Post } from './board.ts';
 import { openDiff } from './diff.ts';
 import { t, type Language } from './language.ts';
-import { buildOverview, type OverviewView } from './overview.ts';
+import { buildOverview, interruptedText, limitStatusText, reportedTokensText, type OverviewView } from './overview.ts';
 import type { Swarm } from './swarm.ts';
 
 export function layout(width: number, height: number): 'focus' | 'columns' {
@@ -321,8 +321,11 @@ export class BoardView {
       const model = `${id} (${flat(member.level)})`;
       const last = this.board.posts.findLast(p => p.author === name);
       const note = last ? `${last.stage === 'blocked' ? t(lang, 'engel · ', 'blocked · ') : t(lang, 'son mesaj ', 'last post ')}#${last.id}` : '';
+      const tokens = reportedTokensText(member.tokens, lang);
+      const limitText = limitStatusText(member.limit, lang);
+      const cut = member.interrupted && !this.board.done && !this.board.completed ? interruptedText(lang) : '';
       if (!cards) {
-        rows.push(`${label}  ${status(state, lang)}  ${paint('dim', model + (note ? ` · ${note}` : ''))}`);
+        rows.push(`${label}  ${status(state, lang)}${cut ? ` · ${cut}` : ''}  ${paint('dim', `${model} · ${tokens}${limitText ? ` · ${limitText}` : ''}${note ? ` · ${note}` : ''}`)}`);
         continue;
       }
       const busy = !this.board.completed && state === 'working';
@@ -330,7 +333,13 @@ export class BoardView {
       const sprite = state !== 'killed' ? beeSprite(color, busy ? this.wing : 0) : undefined;
       const compactModel = [model, model.replace(/^claude-/, ''), id].find(value => visibleWidth(value) <= cell - 14)
         ?? id.replace(/^claude-/, '');
-      const text = [label, '  ' + status(state, lang), paint('dim', `  ${compactModel}`), paint(last?.stage === 'blocked' ? 'gold' : 'dim', `  ${note}`)];
+      const values = Object.values(member.tokens ?? {});
+      const sum = values.length ? values.reduce((a, b) => a + b, 0) : undefined;
+      const short = sum === undefined ? '' : sum >= 1_000_000
+        ? `${(sum / 1_000_000).toFixed(1).replace(/\.0$/, '').replace('.', lang === 'tr' ? ',' : '.')}M`
+        : sum >= 1000 ? `${(sum / 1000).toFixed(1).replace(/\.0$/, '').replace('.', lang === 'tr' ? ',' : '.')}k` : String(sum);
+      const statusRow = '  ' + (short ? `token ${short} · ` : '') + status(state, lang) + (cut ? ` · ${cut}` : '');
+      const text = [label, statusRow, paint('dim', `  ${compactModel}`), paint(last?.stage === 'blocked' ? 'gold' : 'dim', `  ${limitText || note}`)];
       for (let row = 0; row < band; row++) {
         const at = band * Math.floor(i / cols) + row;
         rows[at] = (rows[at] ?? '') + (sprite?.[row] ?? ' '.repeat(12)) + truncate(text[row], cell - 12, '…', true);

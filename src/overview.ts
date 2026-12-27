@@ -120,6 +120,25 @@ export function overviewWorkers(board: Board) {
   return currentProgress(board).workers;
 }
 
+export function interruptedText(lang: 'tr' | 'en') {
+  return lang === 'tr' ? 'kesildi' : 'interrupted';
+}
+
+export function reportedTokensText(tokens: Record<string, number> | undefined, lang: 'tr' | 'en') {
+  const entries = Object.entries(tokens ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  const value = entries.length ? entries.map(([model, n]) => `${model} ${n}`).join(', ')
+    : lang === 'tr' ? 'bilinmiyor' : 'unknown';
+  return `${lang === 'tr' ? 'bildirilen token' : 'reported tokens'}: ${value}`;
+}
+
+export function limitStatusText(limit: Member['limit'], lang: 'tr' | 'en', now = Date.now()) {
+  if (!limit || (limit.until !== undefined && limit.until <= now)) return '';
+  const seconds = limit.until !== undefined ? Math.max(0, Math.ceil((limit.until - now) / 1000)) : undefined;
+  const label = limit.kind === 'quota' ? (lang === 'tr' ? 'kota doldu' : 'quota exhausted')
+    : (lang === 'tr' ? 'geçici bekleme' : 'temporary wait');
+  return `${label} (${limit.model})${seconds !== undefined ? ` · ${seconds}${lang === 'tr' ? ' sn' : 's'}` : ''}`;
+}
+
 function assignedText(progress?: Progress) {
   return progress?.assignment?.body.replace(/^@[\w-]+\s+/, "");
 }
@@ -289,6 +308,11 @@ export function buildOverview(board: Board, options: Options = {}): Overview {
   const current = Object.fromEntries(board.roster.map(m => [m.name, turkish ? tr[m.state] : m.state === "killed" ? "Retired" : m.state]));
   if (phase) current.coordinator = phase;
   for (const w of workstreams) current[w.owners[0]] = w.stale ? (turkish ? tr.stale : "Stale") : turkish ? tr[w.state] : w.state;
+  if (!board.done && !board.completed) {
+    for (const m of board.roster) {
+      if (m.interrupted && m.name !== "coordinator" && !observer(m.name)) current[m.name] = interruptedText(turkish ? "tr" : "en");
+    }
+  }
   const view: OverviewView = {
     version: 1, as_of_seq: seq, updated_at: new Date(now).toISOString(), completed: board.completed,
     goal: plan.goal, headline: `${plan.goal.title}: ${summary}`, running_summary: summary,

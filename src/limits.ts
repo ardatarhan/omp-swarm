@@ -129,6 +129,11 @@ export class Limits {
     return this.exhausted(model) !== undefined;
   }
 
+  cooldown(model: string): { kind: LimitKind; until: number } | undefined {
+    const entry = this.spent.get(model);
+    return entry && entry.until > this.now() ? { kind: entry.kind, until: entry.until } : undefined;
+  }
+
   fallback(current: string, models: readonly string[] | undefined, available: (id: string) => boolean, choose?: Choose): string | undefined {
     if (!models) return;
     const usable = (id: string) => id !== current && !this.isExhausted(id) && available(id);

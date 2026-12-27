@@ -473,3 +473,17 @@ test('atomic exports are private and isolated by session and swarm, even across 
   expect(() => writeOverview(root, 'link', 'bad', second)).toThrow();
   expect(existsSync(join(dir, 'bad'))).toBe(false);
 });
+
+test('overview marks interrupted restored workers distinctly in both languages and drops the mark when cleared', () => {
+  const board = new Board();
+  board.languageMode = 'tr';
+  board.record({ type: 'start', id: 's', title: 'T', goal: 'Goal' });
+  const base: Member = { name: 'dev', brief: 'b', model: 'p/m', level: 'off', cwd: '/p', state: 'waiting', stage: 'waiting', cursor: 0, started: 1, activity: '', interrupted: true };
+  board.update({ ...base, name: 'coordinator', interrupted: false });
+  board.update(base);
+  expect(buildOverview(board).view.now.dev).toBe('kesildi');
+  board.languageMode = 'en';
+  expect(buildOverview(board).view.now.dev).toBe('interrupted');
+  board.update({ ...base, interrupted: false });
+  expect(buildOverview(board).view.now.dev).not.toBe('interrupted');
+});

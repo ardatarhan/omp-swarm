@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { formatPost, observer, type Board, type BoardEvent, type Member, type Narration, type Post, type Stage } from './board.ts';
+import { computeWorkspaceFingerprint, EvidenceError, type EvidenceRecord } from './evidence.ts';
 import { canonical } from './claims.ts';
 import { admit, configured, describeLimits, describeRoles, loadConfig, missing, type MemberSettings } from './config.ts';
 import { externalTools } from './external.ts';
@@ -11,10 +12,20 @@ import { requireSwarmHost, restrictedTools, workerSettings } from './host.ts';
 import { restore } from './journal.ts';
 import { createMonitor, createNarrator, publishOverview } from './observers.ts';
 import { buildOverview, nextStaleAt, overviewDir, setPlan, writeOverview, type Overview } from './overview.ts';
-import { observerBrief, t, type LanguageMode } from './language.ts';
+import { observerBrief, t, type Language, type LanguageMode } from './language.ts';
 import { WorkerPool, workspaceAccess } from './pool.ts';
 import type { Command } from './tools.ts';
 import { removeCopy, sweepCopies, workingCopy, type CopyScope } from './workspace.ts';
+
+function evidenceErrorText(error: unknown, lang: Language, target: string): string {
+  const code = error instanceof EvidenceError ? error.code : 'unreadable';
+  const suffix = error instanceof EvidenceError && error.detail ? ` (${error.detail})` : '';
+  if (code === 'not-git') return t(lang, `${target} bir git deposu değil`, `${target} is not a git repository`);
+  if (code === 'submodule') return t(lang,
+    `${target} submodule (gitlink) içeriyor; güvenli parmak izi için desteklenmiyor`, `${target} contains submodules (gitlinks), which fingerprinting intentionally does not guess`);
+  if (code === 'large-file') return t(lang, `${target} içindeki büyük dosya sınırı aşıldı${suffix}`, `a file in ${target} exceeds the size limit${suffix}`);
+  return t(lang, `${target} parmak izi okunamadı${suffix}`, `could not read the fingerprint of ${target}${suffix}`);
+}
 
 export function canFinish(before: number, now: number, dispatch: Board['dispatch'], busy: number, closed: boolean) {
   return before === now && dispatch === 'assigned' && busy === 0 && !closed;
@@ -230,7 +241,14 @@ export class Swarm {
     this.workVersion++;
     this.doneReports.clear();
     if (this.active) {
+      for (const m of this.board.members.values()) {
+        if (m.interrupted === true) {
+          m.interrupted = false;
+          this.board.update(m);
+        }
+      }
       const previous = this.board.language;
+      this.board.record({ type: 'evidence' });
       this.board.record({ type: 'dispatch', state: 'pending', goal });
       if (this.board.language !== previous) this.pool.refreshLanguage();
       if (this.board.completed) this.board.record({ type: 'resume' });
@@ -287,6 +305,17 @@ export class Swarm {
         name === coordinator || observer(name) || m.state === 'killed' || m.state === 'paused') return false;
     this.hubWork(name);
     this.pool.send(m, { kind: 'private', text });
+    return true;
+  }
+
+  /** Starts exactly one fresh turn for a still-interrupted member; safe against double approvals. */
+  resumeTurn(m: Member, text: string): boolean {
+    if (!this.active || !m.interrupted || m.state === 'killed' || m.state === 'paused' ||
+        this.board.members.get(m.name) !== m || this.pool.busy(m.name)) return false;
+    this.hubWork(m.name);
+    m.interrupted = false;
+    this.board.update(m);
+    this.pool.send(m, { kind: 'wake', text });
     return true;
   }
 
@@ -437,6 +466,7 @@ export class Swarm {
     if (action === 'kill') {
       m.state = 'killed';
       m.activity = '';
+      m.interrupted = false;
       this.board.update(m);
       this.doneReports.delete(name);
       const scope = m.integrator ? this.copyScope : undefined;
@@ -457,6 +487,7 @@ export class Swarm {
     signal?.throwIfAborted();
     if (goal !== this.goalVersion || this.member(name) !== m) throw new Error(changed);
     m.model = next.model;
+    if (m.limit && m.limit.model !== next.model) m.limit = undefined;
     m.models = next.models;
     m.spread = next.spread;
     m.error = undefined;
@@ -558,7 +589,8 @@ export class Swarm {
       const brief = observerBrief(this.board.language, 'monitor');
       this.board.update(this.makeMember('monitor', brief, batch.monitor));
     }
-    for (const m of workers) {
+      for (const m of workers) {
+      m.interrupted = false;
       this.board.update(m);
       if (history?.length) this.board.record({ type: 'history', name: m.name, messages: history });
     }
@@ -571,6 +603,103 @@ export class Swarm {
       lines.push(`Brief #${post.id} @${m.name}`, ...warnings, ...unavailable[i]);
     }
     return `${lines.join('\n')}\n${await this.status()}`;
+  }
+
+  /** Records a worker-declared exit code bound to the workspace fingerprint; Swarm never executes the command. */
+  async recordEvidence(name: string, input: { command: string; exitCode: number }): Promise<string> {
+    this.assertActive();
+    const m = this.member(name);
+    const { language } = this.board;
+    if (observer(name)) throw new Error(t(language, 'Gözlemciler test kanıtı kaydedemez.', 'Observers cannot record test evidence.'));
+    // Heuristic guard (not a universal secret detector): reject obvious credential assignments and credentials in URLs.
+    if (/(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL)[A-Z0-9_]*=/i.test(input.command) ||
+        /\bBearer\s+\S+/i.test(input.command) || /https?:\/\/[^/\s:@]+:[^/\s@]+@/i.test(input.command)) {
+      throw new Error(t(language,
+        'Komut sır veya anahtar-değer içeriyor; kaydedilmedi. Komutu sır olmadan, ortam değişkeni adını değer kullanmadan (ör. $API_TOKEN) ve göreli yollarla yazın.',
+        'Command looks like it contains a secret or credential; not recorded. Re-run without secrets and write it with relative paths and environment variable names (e.g. $API_TOKEN) rather than values.'));
+    }
+    if (/[\u0000-\u001f\u007f]/.test(input.command)) {
+      throw new Error(t(language,
+        'Komut satır sonu veya denetim karakteri içeriyor; kaydedilmedi.',
+        'Command contains a line break or control character; not recorded.'));
+    }
+    const goalVersion = this.goalVersion;
+    const rawCommand = input.command.trim();
+    // Commands are stored verbatim (leading/trailing whitespace trimmed only): converting
+    // absolute paths made two different commands collapse into one record and stale evidence
+    // could slip through finish. Every absolute-path form is rejected outright; https:// URLs
+    // and worker-relative paths (./src/a.ts, ../src/a.ts) stay accepted. An absolute path
+    // *starts* at a delimiter (start, whitespace, quote, backtick, =, (, ), ;, &, |, <, >,
+    // comma, bracket, brace, or a colon that is not :// — so a:/x counts, https:// does not)
+    // followed by file:/, /, or a ~ home form.
+    const pathPattern = /(?:^|[\s"'\x60=();&|<>,[{]|:(?!\/\/))(?:file:\/|\/|~)/i;
+    if (pathPattern.test(rawCommand)) {
+      throw new Error(t(language,
+        'Komut mutlak yol içeriyor; kaydedilmedi. Komutu çalışma dizinine göre göreli yol (veya ortam değişkeni adı) ile yeniden çalıştırıp kaydedin.',
+        'Command contains an absolute path; not recorded. Re-run it with a path relative to the working directory (or an environment variable name) and record that.'));
+    }
+    const command = rawCommand;
+    if (!command) throw new Error(t(language, 'Bir komut belirtin.', 'Provide a command.'));
+    if (command.length > 300) throw new Error(t(language, 'Komut 300 karakteri aşıyor; kısaltıp yeniden deneyin.', 'Command exceeds 300 characters; shorten it and retry.'));
+    // Compute every async value (including scope) before the freshness check so no await remains before recording.
+    let fingerprint: string;
+    try {
+      fingerprint = await computeWorkspaceFingerprint(m.cwd);
+    } catch (error) {
+      throw new Error(evidenceErrorText(error, language, language === 'tr' ? 'komutun' : 'the command workspace'));
+    }
+    const scope: EvidenceRecord['scope'] = (await canonical(m.cwd, '.')) === (await canonical(this.ctx.cwd, '.')) ? 'main' : 'copy';
+    if (!this.active || goalVersion !== this.goalVersion || this.board.members.get(name) !== m || m.state === 'killed') {
+      throw new Error(t(language,
+        'Kanıt hesaplanırken görev, üye durumu veya oturum değişti; kayıt iptal edildi.',
+        'Task, member state or session changed while computing evidence; recording cancelled.'));
+    }
+    if (this.board.evidence.length >= 40 && !this.board.evidence.some(item => item.command === command)) {
+      throw new Error(t(language,
+        'En fazla 40 farklı komut için kanıt tutulabilir; var olan bir komutu güncelleyin veya yeni görev başlatın.',
+        'Evidence is capped at 40 distinct commands; update an existing command or start a new task.'));
+    }
+    const record: EvidenceRecord = {
+      by: name, command, exitCode: input.exitCode, fingerprint, scope,
+    };
+    this.board.record({ type: 'evidence', evidence: record });
+    return t(language,
+      `Kanıt kaydedildi: "${command}" çıkış kodu ${input.exitCode} (worker beyanı; Swarm komutu çalıştırmadı), ${scope === 'main' ? 'ana' : 'kopya'} çalışma alanı parmak izi ${fingerprint.slice(0, 12)}.`,
+      `Evidence recorded: "${command}" exit code ${input.exitCode} (worker-reported; Swarm did not run the command), ${scope} workspace fingerprint ${fingerprint.slice(0, 12)}.`);
+  }
+
+  private async checkEvidence(): Promise<string | undefined> {
+    const records = this.board.evidence;
+    if (!records.length) return undefined;
+    const lang = this.board.language;
+    let current: string;
+    try { current = await computeWorkspaceFingerprint(this.ctx.cwd); }
+    catch (error) {
+      return t(lang, 'Çalışma alanı parmak izi hesaplanamadığı için finish reddedildi: ', 'Finish rejected because the main workspace fingerprint could not be computed: ')
+        + evidenceErrorText(error, lang, lang === 'tr' ? 'ana çalışma alanı' : 'main workspace');
+    }
+    const problems: string[] = [];
+    for (const record of records) {
+      const reasons: string[] = [];
+      if (record.exitCode !== 0) {
+        reasons.push(t(lang, `çıkış kodu 0 değil: ${record.exitCode} (worker beyanı)`, `exit code is not 0: ${record.exitCode} (worker-reported)`)
+          );
+      }
+      if (record.fingerprint !== current) {
+        reasons.push(t(lang,
+          `eski kanıt: çalışma ağacı içeriği kayıt anıyla eşleşmiyor${record.scope === 'copy' ? ' (kopyada alınmış kanıt ana ağaç içeriğiyle aynı değil)' : ''}`,
+          `stale evidence: working tree content no longer matches the recorded fingerprint${record.scope === 'copy' ? ' (evidence recorded in the copy does not match the main tree)' : ''}`));
+      }
+      if (reasons.length) problems.push(`"${record.command}" (${t(lang, 'kaydeden', 'by')} @${record.by}): ${reasons.join('; ')}`);
+    }
+    if (!problems.length) return undefined;
+    return t(lang,
+      'Kanıt kontrolü başarısız; finish reddedildi (çıkış kodları worker beyanıdır, Swarm komutları çalıştırmaz):\n- ',
+      'Evidence check failed; finish rejected (exit codes are worker-reported; Swarm never runs commands):\n- ')
+      + problems.join('\n- ')
+      + t(lang,
+        ' Komutu güncel ağaçta yeniden çalıştırıp record_test_evidence ile yeniden kaydedin.',
+        ' Re-run the command on the current tree and record it again with record_test_evidence.');
   }
 
   private async finish(summary?: string, signal?: AbortSignal) {
@@ -592,6 +721,11 @@ export class Swarm {
       if (this.board.completed) return complete;
     }
     const remaining = this.busy().length;
+    // Fingerprint check awaits; the seq and workVersion checks below still guard concurrent board changes.
+    if (this.board.evidence.length) {
+      const evidenceIssue = await this.checkEvidence();
+      if (evidenceIssue) throw new Error(evidenceIssue);
+    }
     if (seq !== this.board.posts.length || busy.some(m => m.state !== 'waiting' && m.state !== 'working')) throw new Error(changed);
     if (!canFinish(before, this.workVersion, this.board.dispatch, remaining, !this.active)) {
       if (remaining) throw new Error('Workers are still working. Wait for the reports, then retry finish.');

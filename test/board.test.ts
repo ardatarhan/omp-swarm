@@ -251,6 +251,47 @@ function fromBranch(branch: unknown[], appended: unknown[] = []) {
   return restore(api as ExtensionAPI, ctx as unknown as ExtensionContext);
 }
 
+test("restore derives the interrupted mark from working journal state without writing journal or private markers", () => {
+  const appended: unknown[] = [];
+  const base = [
+    entry({ type: "start", id: "s", title: "T", goal: "G" }),
+    entry({ type: "member", member: member("coordinator", { state: "working" }) }),
+    entry({ type: "member", member: member("monitor", { state: "working", narrator: true }) }),
+    entry({ type: "member", member: member("dev", { state: "working" }) }),
+    entry({ type: "member", member: member("idle-one", { state: "waiting" }) }),
+    entry({ type: "history", name: "dev", messages: [
+      { role: "user", content: "SECRET-PRIVATE-CONTENT", timestamp: 1, swarmPrivate: true } as never,
+      { role: "toolResult", toolName: "checkpoint", content: [{ type: "text", text: "ok" }], details: { anchor: { name: "stage-1", summary: "Yarım iş özeti" } }, timestamp: 2 } as never,
+    ] }),
+  ];
+  const restored = fromBranch(base, appended);
+  expect(restored.members.get("dev")).toMatchObject({ state: "waiting", interrupted: true });
+  expect(restored.members.get("coordinator")?.interrupted).toBeFalsy();
+  expect(restored.members.get("monitor")?.interrupted).toBeFalsy();
+  expect(restored.members.get("idle-one")?.interrupted).toBeFalsy();
+  expect(appended).toHaveLength(0);
+  expect(JSON.stringify([...restored.members.values()].map(m => ({ interrupted: m.interrupted })))).not.toContain("private");
+  expect(fromBranch(base, []).members.get("dev")?.interrupted).toBe(true);
+
+  for (const tail of [{ type: "finish" }, { type: "complete" }]) {
+    const stopped = fromBranch([...base, entry(tail as BoardEvent)]);
+    expect(stopped.members.get("dev")?.interrupted).toBeFalsy();
+  }
+});
+
+test("restore keeps non-direct reported tokens from member snapshots and resets in-memory limits and legacy fields", () => {
+  const branch = [
+    entry({ type: "start", id: "s", title: "T", goal: "G" }),
+    entry({ type: "member", member: member("legacy") }),
+    entry({ type: "member", member: member("dev", { state: "working", activity: "writing", tokens: { "provider/model": 128 },
+      limit: { kind: "busy", model: "provider/model", until: Date.now() + 60_000 } }) }),
+  ];
+  const board = fromBranch(branch);
+  expect(board.members.get("legacy")?.tokens).toBeUndefined();
+  expect(board.members.get("dev")).toMatchObject({ state: "waiting", activity: "", tokens: { "provider/model": 128 } });
+  expect(board.members.get("dev")?.limit).toBeUndefined();
+});
+
 test("restore only replays the last start on this branch and parks interrupted workers without rewriting it", () => {
   const old = [
     entry({ type: "start", id: "left", title: "left", goal: "A" }),

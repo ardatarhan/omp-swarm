@@ -95,6 +95,8 @@ Terminals without graphics support use a text view. For a private follow-up, che
 
 **Unknown names go to ordinary OMP chat, not a private agent.**
 
+While a team is active, typing `@` at the start of the input line suggests the current agents (observers excluded) next to the host's own completions — only when the caret sits in a first-line `@token`, so model (`^`), secret (`#`) and mid-text mentions behave as before. A retired name or a clear typo of one agent's name is stopped before sending: the draft is put back into the editor and a warning proposes the live agent; when two names are equally close, neither is picked and both are listed. Note the host itself trims surrounding whitespace from submitted text, so trailing spaces are not restored, and an already-submitted attachment cannot be re-attached to the kept draft. A name that matches an existing file or folder, `@` inside the text, and e-mail addresses still behave as before.
+
 <details>
 <summary>Full-size screenshots · Board and agent history</summary>
 
@@ -126,6 +128,7 @@ Run `/swarm web` to open a read-only view on your machine. Jump from a blocker t
 | `/swarm agents` | Inspect agents without changing OMP's built-in `/agents`. |
 | `@name <message>` | Send a private follow-up to an existing agent. |
 | `/swarm diff` | Review the current Git working tree, even without a team. |
+| `/swarm resume [name]` | List workers whose last state was interrupted (or confirm a named one) and start one confirmed follow-up turn. Nothing starts without confirmation in the UI. |
 | `/swarm web` | Open the local dashboard. |
 | `/swarm web stop` | Close the dashboard only. |
 | `/swarm stop` | Stop the team and dashboard. Keep history and file changes. |
@@ -227,9 +230,13 @@ Limits: 16 sequential calls, 250 ms of JavaScript, 30 seconds total, 16 MiB heap
 
 ## Workspaces and costs
 
-Workers share the project directory by default. Writers with disjoint paths can run together. Overlapping or unspecified write scopes queue. **This is scheduling, not a sandbox.** Shell access is a separate permission. Read-only roles can inspect the project and approved skill files. If a required OMP permission decision cannot be delegated, the tool does not run.
+Workers share the project directory by default. Writers with disjoint paths can run together. Overlapping or unspecified write scopes queue; a queued worker's activity note names the first worker blocking it and the conflicting repo-relative path, distinguishing "writing now" from "waiting ahead in queue", and unspecified scopes show as covering the whole repo. **This is scheduling, not a sandbox.** Shell access is a separate permission. Read-only roles can inspect the project and approved skill files. If a required OMP permission decision cannot be delegated, the tool does not run.
 
-Each active model consumes quota. The first worker brings in a standby monitor that checks for stalls after roughly three minutes without progress. Ask for `@narrator` explicitly for shared progress summaries. Both observers use model requests when they wake. A finished team stays available for follow-ups. Reopening a saved session does not replay unfinished tool calls.
+Each active model consumes quota. The first worker brings in a standby monitor that checks for stalls after roughly three minutes without progress. Ask for `@narrator` explicitly for shared progress summaries. Both observers use model requests when they wake. A finished team stays available for follow-ups. Reopening a saved session does not replay unfinished tool calls; workers whose last state was interrupted are marked as such on the board, in agent detail, the overview and the dashboard. They never start on their own; `/swarm resume` confirms and starts one follow-up turn, and an ordinary `@name <message>` also starts a new turn and clears the mark, as always.
+
+Private turns are excluded from these figures, from the shared board and from the web dashboard; they stay in the local session history. The board card shows only a worker's reported-token total (and nothing when nothing was reported); the per-model breakdown and the `unknown` marker appear in the list view, agent detail and the dashboard. This figure is not a bill or a cost total. A model that hit its quota shows quota exhausted; a short provider wait shows temporary wait with the remaining time, and the note clears itself when the wait ends.
+
+A verifying worker can report a test command and its exit code with the `record_test_evidence` tool; the swarm never runs the command for you and treats the exit code as a declaration. Commands containing absolute paths (`/…` including a bare `/`, `//server/share`, `--opt=/…`, `--root=/`, quoted, `(cd /…`, `file://`, `~/…`) are rejected — this is a heuristic audit, not a sandbox — and `https://…` URLs and relative paths such as `./src/a.ts` and `../src/a.ts` are accepted as given; the command text is stored as typed (leading/trailing whitespace trimmed). `finish` compares the last record per command against a content-based fingerprint of the main working tree (staged, unstaged and untracked files; staging or committing alone does not stale the evidence). Commands with a non-zero exit code or changed tree content reject `finish` with the command name and reason; rerun the command on the current tree and record it again. With no evidence, finishing behaves as before.
 
 <details>
 <summary>Isolate a worker in a separate copy</summary>

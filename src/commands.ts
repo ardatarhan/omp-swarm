@@ -1,18 +1,237 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { languageModes } from './language.ts';
+import { observer } from './board.ts';
 
-const actions = ['board', 'agents', 'diff', 'web', 'web stop', 'stop'] as const;
+/** A member as far as addressing is concerned. */
+export type MemberRef = { name: string; state: string };
+
+/** Why an `@name` addressee was or was not recognized as a deliverable member. */
+export type Addressee =
+  | { kind: 'member' }
+  | { kind: 'retired' }
+  | { kind: 'typo'; suggestion: string }
+  | { kind: 'ambiguous'; candidates: string[] }
+  | { kind: 'unknown' };
+
+function editDistance(a: string, b: string): number {
+  const row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let diagonal = row[0];
+    row[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const up = row[j];
+      row[j] = Math.min(row[j] + 1, row[j - 1] + 1, diagonal + (a[i - 1] === b[j - 1] ? 0 : 1));
+      diagonal = up;
+    }
+  }
+  return row[b.length];
+}
+
+/** A one-keystroke slip for short names, two for medium, three only for long ones. */
+const typoLimit = (length: number) => (length <= 4 ? 1 : length <= 8 ? 2 : 3);
+
+/** Members that can receive a private turn right now: current workers, never observers or the coordinator. */
+export function liveRecipients(members: Iterable<MemberRef>): string[] {
+  const names: string[] = [];
+  for (const member of members)
+    if (receivable(member)) names.push(member.name);
+  return names;
+}
+
+function receivable(member: MemberRef): boolean {
+  return !observer(member.name) && member.name !== 'coordinator' && (member.state === 'working' || member.state === 'waiting');
+}
+
+/**
+ * Classify a leading `@name`. Observers, the coordinator and paused members stay in the
+ * existing delivery path, so they count as members here; only killed members and near-miss
+ * names are blocked. The roster is materialized once, so one-shot iterators are fine.
+ */
+export function addresseeStatus(name: string, members: Iterable<MemberRef>): Addressee {
+  const roster = [...members];
+  let retired = false;
+  for (const member of roster) {
+    if (observer(member.name) || member.state !== 'killed') {
+      if (member.name === name) return { kind: 'member' };
+    } else if (member.name === name) retired = true;
+  }
+  if (retired) return { kind: 'retired' };
+  const close = roster
+    .filter(member => receivable(member) && member.name !== name)
+    .map(member => ({ candidate: member.name, distance: editDistance(name, member.name) }))
+    .filter(({ distance }) => distance <= typoLimit(name.length))
+    .sort((a, b) => a.distance - b.distance || a.candidate.localeCompare(b.candidate));
+  if (!close.length) return { kind: 'unknown' };
+  if (close.length === 1 || close[0].distance < close[1].distance)
+    return { kind: 'typo', suggestion: close[0].candidate };
+  return { kind: 'ambiguous', candidates: [...new Set(close.map(({ candidate }) => candidate))] };
+}
+
+/**
+ * Full send-time verdict: an existing file or folder with this name is a path, not a
+ * member slip, so it passes through like any other unknown name.
+ */
+export function addresseeVerdict(name: string, members: Iterable<MemberRef>, cwd: string): Addressee {
+  if (existsSync(join(cwd, name))) return { kind: 'unknown' };
+  return addresseeStatus(name, members);
+}
+
+/** The leading `@name` token when the first line is exactly one, else undefined. */
+export function memberToken(line: string): string | undefined {
+  return /^@([\w-]*)$/.exec(line)?.[1];
+}
+
+/** Prefix-filtered live member rows for the composer popup. */
+export function memberNameItems(token: string, names: readonly string[]): { value: string; label: string; icon: string }[] {
+  const lower = token.toLowerCase();
+  return names.filter(name => name.toLowerCase().startsWith(lower)).map(name => ({ value: name, label: `@${name}`, icon: '@' }));
+}
+
+/** Replace the leading token line with the picked member, leaving room for the message body. */
+export function applyMemberName(value: string) {
+  const line = `@${value} `;
+  return { line, cursorCol: line.length };
+}
+
+/**
+ * Structural shape of one member row inside the host's unified mention palette. The host's
+ * `MentionItem` type is not exported through the package's exports map, so rows are cast at
+ * the single call boundary in index.ts; every field mirrors the host interface.
+ */
+export interface MemberMentionRow {
+  value: string;
+  label: string;
+  insertText: string;
+  appendSpace: true;
+  category: 'chat';
+  tier: number;
+  pickerItem: { id: string; label: string };
+}
+
+const ownMentionRows = new WeakSet<object>();
+
+/** One live member as a unified-mention row in the host's people scope. */
+export function memberMentionRow(name: string): MemberMentionRow {
+  const row: MemberMentionRow = {
+    value: name,
+    label: `@${name}`,
+    insertText: `@${name}`,
+    appendSpace: true,
+    category: 'chat',
+    tier: 0,
+    pickerItem: { id: `omp-swarm:${name}`, label: `@${name}` },
+  };
+  ownMentionRows.add(row);
+  return row;
+}
+
+/** True for rows this extension produced, as opposed to host palette rows. */
+export function isMemberMentionRow(item: unknown): boolean {
+  return typeof item === 'object' && item !== null && ownMentionRows.has(item);
+}
+
+/**
+ * Members join only when the caret sits in a first-line `@token`: the token between the
+ * trigger and the caret must be exactly the mention being completed. Model (`^`), secret
+ * (`#`) and mid-text mentions never gain member rows. Returns undefined when out of place.
+ */
+export function inPlaceMemberMention(lines: readonly string[], cursorLine: number, cursorCol: number): string | undefined {
+  if (cursorLine !== 0) return;
+  const line = lines[0] ?? '';
+  if (cursorCol > line.length) return;
+  return memberToken(line.slice(0, cursorCol));
+}
+
+/**
+ * Append member rows to a unified mention snapshot: host rows, their order and the selection
+ * stay untouched; members are added after them in both the item list and the palette view.
+ * `token` is the in-place `@ön` from `inPlaceMemberMention`; empty token means bare `@`.
+ */
+export function mergeMemberMentions<S extends {
+  items: readonly unknown[];
+  query: { query: string };
+  mention: { pickerItems: readonly unknown[]; order: readonly unknown[] };
+}>(snapshot: S | null, names: readonly string[], token?: string): S | null {
+  if (!snapshot || token === undefined) return snapshot;
+  const typed = token.toLowerCase();
+  const fresh = names
+    .filter(name => name.toLowerCase().startsWith(typed))
+    .map(memberMentionRow)
+    .filter(row => !snapshot.items.some(item => (item as { value?: string }).value === row.value));
+  if (!fresh.length) return snapshot;
+  return {
+    ...snapshot,
+    items: [...snapshot.items, ...fresh],
+    mention: {
+      ...snapshot.mention,
+      pickerItems: [...snapshot.mention.pickerItems, ...fresh.map(row => row.pickerItem)],
+      order: [...snapshot.mention.order, ...fresh.map(row => row.pickerItem.id)],
+    },
+  } as S;
+}
+
+/** Build a minimal valid unified snapshot for member-only rows when the host returned none. */
+export function memberOnlySnapshot(names: readonly string[], token: string): {
+  items: ReturnType<typeof memberMentionRow>[];
+  prefix: string;
+  query: { query: string };
+  mention: { pickerItems: { id: string; label: string }[]; order: string[] };
+} | null {
+  const fresh = names
+    .filter(name => name.toLowerCase().startsWith(token.toLowerCase()))
+    .map(memberMentionRow);
+  if (!fresh.length) return null;
+  return {
+    items: fresh,
+    prefix: `@${token}`,
+    query: { query: token },
+    mention: {
+      pickerItems: fresh.map(row => row.pickerItem),
+      order: fresh.map(row => row.pickerItem.id),
+    },
+  };
+}
+
+/** Engine-shaped replacement of the `@token` before the caret with the given insert text. */
+export function applyMentionToken(
+  lines: string[],
+  cursorLine: number,
+  cursorCol: number,
+  prefix: string,
+  insertText: string,
+): { lines: string[]; cursorLine: number; cursorCol: number } {
+  const current = lines[cursorLine] ?? '';
+  const prefixStart = Math.max(0, cursorCol - prefix.length);
+  const replacement = `${insertText} `;
+  const next = [...lines];
+  next[cursorLine] = `${current.slice(0, prefixStart)}${replacement}${current.slice(cursorCol)}`;
+  return { lines: next, cursorLine, cursorCol: prefixStart + replacement.length };
+}
+
+const actions = ['board', 'agents', 'diff', 'resume', 'web', 'web stop', 'stop'] as const;
 const choices = [...actions, 'config', 'config edit', 'config reset', ...languageModes.map(mode => `lang ${mode}`)];
-type Request = { action: typeof actions[number] | 'prompt' } | { action: 'start'; goal: string }
+export type ResumeRequest = { action: 'resume'; name: string | undefined };
+type GeneralAction = Exclude<typeof actions[number], 'resume'>;
+type Request =
+  | { action: GeneralAction | 'prompt' }
+  | { action: 'start'; goal: string }
+  | ResumeRequest
   | { action: 'lang' | 'config'; value: string };
 
 export function parse(input: string): Request {
   const goal = input.trim();
   if (!goal) return { action: 'prompt' };
   const command = goal.replace(/\s+/g, ' ');
+  const resume = /^resume(?:\s+([a-z][\w-]*))?$/i.exec(command);
+  if (resume) {
+    const found: ResumeRequest = { action: 'resume', name: resume[1]?.toLowerCase() };
+    return found;
+  }
   for (const action of ['config', 'lang'] as const) {
     if (command === action || command.startsWith(`${action} `)) return { action, value: command.slice(action.length + 1) };
   }
-  const action = actions.find(name => name === command);
+  const action = actions.find((name): name is GeneralAction => name === command);
   return action ? { action } : { action: 'start', goal };
 }
 

@@ -391,6 +391,67 @@ test('agent run time ends at the first transition out of working, not a later cu
   expect(plain(detail.render(100, 36).join('\n'))).toMatch(/bekliyor · 4 sn · 4 adım/);
 });
 
+test('board and local agent detail show interrupted marks and last checkpoint name and summary', () => {
+  const { board, screen } = fixture();
+  const dev = board.members.get('ui')!;
+  board.update({ ...dev, interrupted: true });
+  board.record({ type: 'history', name: 'ui', messages: [
+    { role: 'toolResult', toolName: 'checkpoint', content: [{ type: 'text', text: 'ok' }],
+      details: { anchor: { name: 'impl-part', summary: 'Parser kısmen yazıldı' } }, timestamp: 1 } as never,
+  ] });
+  expect(screen(120, 52)).toContain('kesildi');
+  const detail = plain(new AgentDetail(board, 'ui', undefined).render(140, 40).join('\n'));
+  expect(detail).toContain('kesildi');
+  expect(detail).toContain('impl-part');
+  expect(detail).toContain('Parser kısmen yazıldı');
+
+  board.languageMode = 'en';
+  expect(screen(120, 52)).toContain('interrupted');
+  expect(plain(new AgentDetail(board, 'ui', undefined).render(140, 40).join('\n'))).toContain('Last checkpoint: impl-part');
+
+  board.update({ ...board.members.get('ui')!, interrupted: false });
+  expect(screen(120, 52)).not.toContain('interrupted');
+});
+
+test('board cards show compact labeled tokens on the status row without cutting into the member name budget', () => {
+  const { board, screen } = fixture(true);
+  for (const m of board.members.values()) board.update({ ...m, tokens: undefined });
+  const offsets = new Map<number, number>();
+  for (const width of [84, 105]) offsets.set(width, screen(width, 52).split('\n').find(line => line.includes('coordinator'))!.indexOf('coordinator'));
+  for (const m of board.members.values()) board.update({ ...m, tokens: { [m.model]: 12345 } });
+  for (const width of [84, 105]) {
+    const tr = screen(width, 52);
+    expect(tr).toContain('token 12,3k');
+    const after = tr.split('\n').find(line => line.includes('coordinator'));
+    expect(after?.indexOf('coordinator')).toBe(offsets.get(width)!);
+  }
+  // Unreported tokens render nothing on cards.
+  for (const m of board.members.values()) board.update({ ...m, tokens: undefined });
+  expect(screen(105, 52)).not.toContain('token 12');
+  board.languageMode = 'en';
+  board.update({ ...board.members.get('coordinator')!, tokens: { model: 12345 } });
+  expect(screen(105, 52)).toContain('token 12.3k');
+});
+
+test('board cards and agent detail show reported tokens and quota vs busy labels in both languages', () => {
+  const { board, screen } = fixture();
+  const ui = board.members.get('ui')!;
+  board.update({ ...ui, tokens: { 'mock/demo': 42 }, limit: { kind: 'quota', model: 'mock/demo', until: Date.now() + 60_000 } });
+  expect(screen(120, 52)).toContain('42');
+  const detail = new AgentDetail(board, 'ui', undefined);
+  const frame = plain(detail.render(120, 40).join('\n'));
+  expect(frame).toContain('bildirilen token: mock/demo 42');
+  expect(frame).toContain('kota doldu (mock/demo)');
+
+  board.languageMode = 'en';
+  const enDetail = new AgentDetail(board, 'ui', undefined);
+  const enFrame = plain(enDetail.render(120, 40).join('\n'));
+  expect(enFrame).toContain('reported tokens: mock/demo 42');
+  expect(enFrame).toContain('quota exhausted (mock/demo)');
+  board.update({ ...ui, tokens: undefined, limit: { kind: 'busy', model: 'mock/demo', until: Date.now() + 30_000 } });
+  expect(plain(new AgentDetail(board, 'ui', undefined).render(120, 40).join('\n'))).toContain('temporary wait (mock/demo)');
+});
+
 test('small cards retain the model version and mention the last public post independently', () => {
   const { board, screen } = fixture(true);
   board.update({ ...board.members.get('ui')!, model: 'provider/claude-sonnet-5-6' });
