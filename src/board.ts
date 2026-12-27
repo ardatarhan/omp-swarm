@@ -64,31 +64,27 @@ export function observer(name: string) {
   return name === "monitor" || name === "narrator";
 }
 
-export function mentions(body: string): string[] {
-  const names = new Set<string>();
-  const collect = (text: string) => {
-    // Inline code closes only on a complete backtick run of the same length.
-    const plain = text.replace(/^[ \t]*>.*$/gm, "")
-      .replace(/(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|"[^"\n]*"|(?<!\w)'[^'\n]*'(?!\w)|“[^”\n]*”|‘[^’\n]*’/g, "");
-    for (const match of plain.matchAll(/(?<![\p{L}\p{N}_./+!-])@([a-z][\w-]*)/giu)) names.add(match[1].toLowerCase());
-  };
+// Keep block boundaries so adjacent items cannot turn into a single address.
+const block = (text: string) => `${text}\n`;
+const mentionText: Bun.markdown.RenderCallbacks = {
+  blockquote: () => "\n",
+  code: () => "\n",
+  codespan: () => " ",
+  paragraph: block,
+  heading: block,
+  listItem: block,
+  th: block,
+  td: block,
+};
 
-  // A block fence can close with a longer run, or extend to the end of the post.
-  let fence = "";
-  let start = 0;
-  for (const match of body.matchAll(/^ {0,3}(`{3,}|~{3,})([^\r\n]*)/gm)) {
-    const [, run, rest] = match;
-    if (fence) {
-      if (!run.startsWith(fence) || !/^[ \t]*$/.test(rest)) continue;
-      fence = "";
-      start = match.index + match[0].length;
-    } else {
-      if (run[0] === "`" && rest.includes("`")) continue;
-      collect(body.slice(start, match.index));
-      fence = run;
-    }
-  }
-  if (!fence) collect(body.slice(start));
+export function mentions(body: string): string[] {
+  if (!body.includes("@")) return [];
+  // Strip explicit quote lines first: an unquoted reply on the next line is a live call,
+  // even where Markdown would treat it as a lazy continuation of the quote.
+  const plain = Bun.markdown.render(body.replace(/^[ \t]*>.*$/gm, ""), mentionText)
+    .replace(/"[^"\n]*"|(?<!\w)'[^'\n]*'(?!\w)|“[^”\n]*”|‘[^’\n]*’/g, "");
+  const names = new Set<string>();
+  for (const match of plain.matchAll(/(?<![\p{L}\p{N}_./+!-])@([a-z][\w-]*)/giu)) names.add(match[1].toLowerCase());
   return [...names];
 }
 
@@ -163,9 +159,12 @@ export class Board {
         break;
       case "post":
         this.posts.push(event.post);
-        // Only coordinator assignments to real workers satisfy the dispatch requirement.
-        if (!event.post.final && event.post.author === "coordinator" &&
-          event.post.to.some(name => !observer(name) && name !== "coordinator")) this.dispatch = "assigned";
+        // Only assignments to a worker able to receive the post satisfy dispatch.
+        if (!event.post.final && event.post.author === "coordinator" && event.post.to.some(name => {
+          if (observer(name) || name === "coordinator") return false;
+          const state = this.members.get(name)?.state;
+          return state === "waiting" || state === "working";
+        })) this.dispatch = "assigned";
         break;
       case "history": {
         const log = this.history.get(event.name) ?? [];

@@ -43,6 +43,14 @@ test("Markdown block fences accept longer closers and protect incomplete code th
   expect(mentions("```a```\n@real")).toEqual(["real"]);
 });
 
+test("fences nested in list items do not notify code examples or hide later calls", () => {
+  expect(mentions("- ```ts\n  @all\n  ```\n\n@ui")).toEqual(["ui"]);
+  expect(mentions("1. ~~~md\n   @all\n   ~~~~\n2. @api\n3. @ui")).toEqual(["api", "ui"]);
+  expect(mentions("- outer\n  * ```ts\n    @all\n    ```\n  * @docs\n\n@api")).toEqual(["docs", "api"]);
+  expect(mentions("- @ui\n- @docs\n\n@api")).toEqual(["ui", "docs", "api"]);
+  expect(mentions("- > @all is a quotation\n- @ui")).toEqual(["ui"]);
+});
+
 test("overlapping direct, group and broadcast calls exclude the author and retired workers", () => {
   const first = member("fix-1", { group: "fix" });
   const board = team(first, member("fix-2", { group: "fix" }), member("docs"));
@@ -152,6 +160,21 @@ test("the default page leaves the twenty-first unread post for the next read", (
   expect(page).toContain("item 20");
   expect(page).not.toContain("item 21");
   expect(board.read(dev)).toContain("item 21");
+});
+
+test("dispatch requires a worker that can receive the assignment at the time of the post", () => {
+  const dev = member("dev", { state: "paused" });
+  const board = team(dev, member("monitor"), member("old", { state: "killed" }));
+  board.post("coordinator", "@dev @monitor inspect");
+  expect(board.dispatch).toBe("pending");
+  board.record({ type: "dispatch", state: "warned" });
+  board.apply({ type: "post", post: { id: 2, time: 2, author: "coordinator", body: "inspect", to: ["old", "missing"] } });
+  expect(board.dispatch).toBe("warned");
+  dev.state = "working";
+  board.update(dev);
+  expect(board.dispatch).toBe("warned");
+  board.post("coordinator", "@all inspect");
+  expect(board.dispatch).toBe("assigned");
 });
 
 test("only worker assignments count; next task resets the plan but preserves prior work", () => {
