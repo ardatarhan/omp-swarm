@@ -36,6 +36,7 @@ async function fixture() {
     ui: { notify: (text: string) => warnings.push(text) },
     sessionManager: { getBranch: () => branch, getSessionFile: () => undefined, getSessionId: () => 'test-session' },
     setInterval(fn: () => void) { return -checks.push(fn); },
+    clearTimer(timer: number) { checks.splice(-timer - 1, 1); },
   } as unknown as ExtensionContext;
   const swarm = new Swarm(pi, ctx);
   const { board } = swarm;
@@ -66,7 +67,7 @@ async function fixture() {
   await swarm.start('İlk görev');
   const add = (name: string) => swarm.manage({ action: 'add', name, brief: 'Kontrol et', paths: ['src'] });
   const finish = () => swarm.manage({ action: 'finish', summary: 'Kontrol edildi.' });
-  return { swarm, board, branch, park, sent, messages, warnings, add, finish, cwd, timers: () => checks.length };
+  return { swarm, board, branch, park, sent, messages, warnings, add, finish, cwd, timers: () => checks.length, tick: () => checks.at(-1)?.() };
 }
 
 test('R3: completion is valid only for the same assigned, idle, open work version', () => {
@@ -101,7 +102,7 @@ test('every explicit goal resets assignment even when the previous team is still
   await expect(finish()).rejects.toThrow(/assign/i);
 });
 
-for (const change of ['mention', 'direct', 'hub', 'input', 'post'] as const) {
+for (const change of ['mention', 'direct', 'hub', 'input', 'post', 'tool'] as const) {
   test(`R3: ${change} during the parking window invalidates a stale summary even if idle again`, async () => {
     const { swarm, board, add, park, finish } = await fixture();
     await add('ui');
@@ -112,6 +113,7 @@ for (const change of ['mention', 'direct', 'hub', 'input', 'post'] as const) {
     if (change === 'hub') swarm.hubWork('ui');
     if (change === 'input') swarm.userInput();
     if (change === 'post') swarm.post('coordinator', 'Yeni bulgu');
+    if (change === 'tool') swarm.workerTool('ui', 'read_board');
     park('ui');
     await expect(pending).rejects.toThrow(/changed/i);
     expect(board.completed).toBe(false);
@@ -126,6 +128,7 @@ test('two finishes racing to park record one result and leave the team on standb
   swarm.post('api', '@coordinator bitti', 'done');
   const pending = [finish(), finish()];
   expect(board.completed).toBe(false);
+  swarm.workerTool('api', 'swarm_wait');
   park('api');
   await Promise.all(pending);
   await finish();
@@ -165,6 +168,83 @@ test('wait returns an addressed report once without duplicating the Hub wake or 
   worker.error = 'provider echoed private-42';
   park('api');
   expect(JSON.stringify([swarm.overview(), messages, await swarm.manage({ action: 'status' })])).not.toContain('private-42');
+});
+
+for (const order of ['abort-first', 'report-first'] as const) {
+  test(`a cancelled wait cannot consume an unread report: ${order}`, async () => {
+    const { swarm, board, add } = await fixture();
+    await add('api');
+    const abort = new AbortController();
+    const waiting = swarm.waitForWorkers(abort.signal);
+    if (order === 'abort-first') abort.abort();
+    swarm.post('api', '@coordinator report-42', 'blocked');
+    if (order === 'report-first') abort.abort();
+    await expect(waiting).rejects.toThrow(/abort/i);
+    const lead = board.members.get('coordinator')!;
+    expect(board.read(lead)).toContain('report-42');
+    expect(board.read(lead)).not.toContain('report-42');
+  });
+}
+
+test('changing a paused monitor model after restore arms only the new work', async () => {
+  const { swarm, board, add, park, timers, tick } = await fixture();
+  await add('api');
+  park('api');
+  const monitor = board.members.get('monitor')!;
+  monitor.state = 'paused';
+  board.update(monitor);
+  await swarm.dispose();
+  const restored = new Swarm(swarm.pi, swarm.ctx);
+  cleanup.push(() => restored.dispose());
+  const sends: string[] = [];
+  spyOn(restored['pool'], 'send').mockImplementation(m => { sends.push(m.name); });
+  const before = timers();
+  restored.post('coordinator', '@api continue');
+  await restored.manage({ action: 'model', name: 'monitor', model: 'two' });
+  expect(timers()).toBe(before + 1);
+  const clock = spyOn(Date, 'now').mockReturnValue(Date.now() + 180_001);
+  try {
+    tick();
+    tick();
+    expect(sends).toEqual(['api', 'monitor']);
+  } finally { clock.mockRestore(); }
+});
+
+test('an active, silent worker becomes stale for live subscribers without a stall wake or journal entry', async () => {
+  const { swarm, board, add, sent, tick, branch } = await fixture();
+  await add('ui');
+  const stale = () => swarm.overview().view.workstreams[0].stale;
+  expect(stale()).toBe(false);
+  const observed: boolean[] = [];
+  const unsubscribe = board.subscribe(() => { observed.push(stale()); });
+  const before = branch.length;
+  const clock = spyOn(Date, 'now').mockReturnValue(Date.now() + 180_001);
+  try {
+    tick();
+    tick();
+    expect(stale()).toBe(true);
+    expect(observed).toEqual([true]);
+    expect(sent).toEqual(['ui:public']);
+    expect(branch).toHaveLength(before);
+  } finally { clock.mockRestore(); unsubscribe(); }
+});
+
+test('a fresh report moves the stale deadline without waking a busy monitor', async () => {
+  const { swarm, add, sent, tick } = await fixture();
+  await add('ui');
+  const start = Date.now();
+  const clock = spyOn(Date, 'now').mockReturnValue(start + 120_000);
+  try {
+    swarm.post('ui', 'Güncelleme', 'working');
+    expect(swarm.overview().view.workstreams[0].stale).toBe(false);
+    clock.mockReturnValue(start + 180_001);
+    tick();
+    expect(swarm.overview().view.workstreams[0].stale).toBe(false);
+    clock.mockReturnValue(start + 300_000);
+    tick();
+    expect(swarm.overview().view.workstreams[0].stale).toBe(true);
+    expect(sent).toEqual(['ui:public']);
+  } finally { clock.mockRestore(); }
 });
 
 test('cancellation stops waiting, never finalizes or closes a switched branch; restore arms no timers', async () => {
@@ -267,6 +347,40 @@ test('a clean working copy survives branch disposal but not explicit stop', asyn
   await restored.stop();
   expect(existsSync(copy.cwd)).toBe(false);
   expect(existsSync(cwd)).toBe(true);
+});
+
+test('model switch refuses incoming messages before a closed mailbox can swallow them', async () => {
+  const { swarm, board, sent, add, park } = await fixture();
+  await add('ui');
+  await add('api');
+  park('ui');
+  const release = Promise.withResolvers<void>();
+  spyOn(swarm['pool'], 'close').mockImplementationOnce(() => release.promise);
+  const changing = swarm.manage({ action: 'model', name: 'ui', model: 'two' });
+  try {
+    expect(swarm.direct('ui', 'private-42')).toBe(false);
+    expect(() => swarm.post('coordinator', '@all an update')).toThrow(/switch/i);
+    expect(board.posts.some(post => post.body.includes('an update'))).toBe(false);
+    swarm.post('coordinator', '@api continue');
+    expect(sent.slice(2)).toEqual(['api:public']);
+  } finally {
+    release.resolve();
+    await changing;
+  }
+  expect(swarm.direct('ui', 'private-42')).toBe(true);
+  swarm.post('coordinator', '@ui resume');
+  expect(sent.slice(-2)).toEqual(['ui:private', 'ui:public']);
+});
+
+test('a tools-limited role cannot accept integration even without an explicit readOnly flag', async () => {
+  const { swarm, board, cwd, add, park } = await fixture();
+  writeFileSync(join(cwd, '.omp', 'swarm.json'), JSON.stringify({ models: { lead: { tools: ['read', 'grep'] } } }));
+  await add('lead');
+  park('lead');
+  const request = { action: 'add', name: 'dev', workspace: 'copy', integrator: 'lead', brief: 'test' } as const;
+  await expect(swarm.manage(request)).rejects.toThrow(/writable integrator/);
+  expect(board.members.has('dev')).toBe(false);
+  expect(await swarm.manage({ action: 'status' })).toMatch(/@lead:.*read-only/);
 });
 
 test('only explicit forks copy parked history; changing a paused model never changes the parent', async () => {

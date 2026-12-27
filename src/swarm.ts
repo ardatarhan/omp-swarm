@@ -6,11 +6,10 @@ import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { formatPost, observer, type Board, type BoardEvent, type Member, type Narration, type Post, type Stage } from './board.ts';
 import { canonical } from './claims.ts';
 import { admit, configured, describeLimits, describeRoles, loadConfig, missing, type MemberSettings } from './config.ts';
-import { allowed } from './host.ts';
 import { restore } from './journal.ts';
 import { createMonitor, createNarrator, publishOverview } from './observers.ts';
-import { buildOverview, isTurkish, overviewDir, setPlan, writeOverview, type Overview } from './overview.ts';
-import { WorkerPool } from './pool.ts';
+import { buildOverview, isTurkish, nextStaleAt, overviewDir, setPlan, writeOverview, type Overview } from './overview.ts';
+import { WorkerPool, workspaceAccess } from './pool.ts';
 import type { Command } from './tools.ts';
 import { removeCopy, sweepCopies, workingCopy, type CopyScope } from './workspace.ts';
 
@@ -36,16 +35,18 @@ export class Swarm {
   private owner?: CopyScope;
   private readonly lifetime = new AbortController();
   private readonly doneReports = new Set<string>();
-  private readonly waiters = new Set<(report: string) => void>();
+  private readonly waiters = new Set<(report: Post) => void>();
   private readonly states = new Map<string, Member['state']>();
   private readonly monitor;
   private readonly requestNarration;
   private timer?: Timer;
+  private staleAt = Infinity;
   private snapshot?: Overview;
   private exportFailed = false;
   private workVersion = 0;
   private goalVersion = 0;
   private mutation?: Promise<string>;
+  private switching?: string;
   private shutdown?: Promise<void>;
 
   constructor(readonly pi: ExtensionAPI, public ctx: ExtensionContext) {
@@ -113,22 +114,30 @@ export class Swarm {
   }
 
   private narrate() {
-    if (!this.board.members.get('narrator')?.narrator) return;
+    if (this.switching === 'narrator' || !this.board.members.get('narrator')?.narrator) return;
     void this.requestNarration().catch(() => {
       if (this.active) this.warn('Swarm narrator could not finish the update.');
     });
   }
 
   private watch() {
-    if (this.timer !== undefined || this.board.members.get('monitor')?.state !== 'waiting') return;
+    if (this.timer !== undefined) return;
     this.timer = this.ctx.setInterval(() => {
-      if (this.active && !this.board.completed) this.monitor.tick(Date.now(), !!this.mutation || (!this.waiters.size && !this.ctx.isIdle()));
+      if (!this.active || this.board.completed) return;
+      const now = Date.now();
+      if (now >= this.staleAt) {
+        this.refresh();
+        this.board.refresh();
+      }
+      this.monitor.tick(now, !!this.mutation || (!this.waiters.size && !this.ctx.isIdle()));
     }, 5000);
   }
 
   private unwatch() {
-    clearInterval(this.timer);
-    this.timer = undefined;
+    if (this.timer !== undefined) {
+      this.ctx.clearTimer(this.timer);
+      this.timer = undefined;
+    }
   }
 
   overview(): Overview {
@@ -137,6 +146,7 @@ export class Swarm {
 
   private refresh() {
     this.snapshot = undefined;
+    this.staleAt = nextStaleAt(this.board);
     const file = this.ctx.sessionManager.getSessionFile();
     if (!file || !this.board.id || this.exportFailed) return;
     try {
@@ -218,6 +228,11 @@ export class Swarm {
   /** Conversation can supersede an in-flight result without reopening a completed task. */
   userInput() { this.workVersion++; }
 
+  /** Only parking can follow a done report without superseding it. */
+  workerTool(name: string, toolName: string): void {
+    if (toolName !== 'swarm_wait' && this.doneReports.delete(name)) this.workVersion++;
+  }
+
   /** Called for Hub steering as well as work dispatched through our own mailbox. */
   hubWork(name: string) {
     this.assertActive();
@@ -232,7 +247,8 @@ export class Swarm {
 
   direct(name: string, text: string): boolean {
     const m = this.board.members.get(name);
-    if (!this.active || !text.trim() || !m || name === coordinator || observer(name) || m.state === 'killed' || m.state === 'paused') return false;
+    if (!this.active || !text.trim() || !m || name === this.switching ||
+        name === coordinator || observer(name) || m.state === 'killed' || m.state === 'paused') return false;
     this.hubWork(name);
     this.pool.send(m, { kind: 'private', text });
     return true;
@@ -240,6 +256,11 @@ export class Swarm {
 
   post(author: string, message: string, stage?: Stage, hubDelivery = true): Post {
     this.assertActive();
+    // A model switch closes the old mailbox before opening the replacement.
+    // Reject the whole broadcast before journaling; retry must not double-deliver to peers.
+    if (this.switching && !observer(this.switching) && this.board.recipients(message.trim()).to.includes(this.switching)) {
+      throw new Error(`Wait for @${this.switching} to finish switching models before posting.`);
+    }
     const { post, warnings } = this.board.post(author, message, stage);
     if (warnings.length) this.warn(warnings.join(' · '));
     if (stage === 'done') this.doneReports.add(author);
@@ -247,11 +268,10 @@ export class Swarm {
     if (!observer(author)) this.monitor.progress();
     for (const name of post.to) {
       if (name === coordinator) {
-        if (this.waiters.size) {
-          const text = formatPost(post);
-          for (const notify of this.waiters) notify(text);
-          this.waiters.clear();
-          this.board.delivered(this.member(coordinator), [post.id]);
+        const notify = this.waiters.values().next().value;
+        if (notify) {
+          this.waiters.delete(notify);
+          notify(post);
         } else if (!hubDelivery) {
           // A registered Hub turn already wakes its owner. Only pre-registration failures need this.
           this.pi.sendMessage({ customType: 'swarm-mention', display: false,
@@ -287,15 +307,21 @@ export class Swarm {
     }
     const busy = this.busy();
     if (!busy.length) return `Workers parked.\n${this.board.read(lead)}`;
-    const report = Promise.withResolvers<string>();
-    const abort = () => report.reject(cancel.reason);
+    const report = Promise.withResolvers<Post>();
+    const abort = () => {
+      this.waiters.delete(report.resolve);
+      report.reject(cancel.reason);
+    };
     cancel.addEventListener('abort', abort, { once: true });
     this.waiters.add(report.resolve);
     try {
       const idle = Promise.all(busy.map(m => this.pool.idle(m.name)));
-      const text = await Promise.race([report.promise, idle]);
+      const result = await Promise.race([report.promise, idle]);
       cancel.throwIfAborted();
-      if (typeof text === 'string') return text;
+      if (!Array.isArray(result)) {
+        this.board.delivered(lead, [result.id]);
+        return formatPost(result);
+      }
       const state = this.busy().length ? 'Worker activity changed.' : 'Workers parked.';
       return `${state}\n${this.board.read(lead)}`;
     } finally {
@@ -305,8 +331,9 @@ export class Swarm {
   }
 
   private status() {
+    const parent = this.pi.getActiveTools();
     const lines = this.board.roster.map(m => {
-      const scope = m.readOnly ? 'read-only' : m.paths?.join(', ') || 'shared scope';
+      const scope = workspaceAccess(m, parent).writer ? m.paths?.join(', ') || 'shared scope' : 'read-only';
       const copy = m.integrator ? ` · ${m.cwd}${m.branch ? ` (${m.branch})` : ''} → @${m.integrator}` : '';
       return `@${m.name}: ${m.state} / ${m.stage} · ${m.model} · ${scope}${copy}`;
     });
@@ -343,7 +370,6 @@ export class Swarm {
       m.activity = '';
       this.board.update(m);
       this.doneReports.delete(name);
-      if (name === 'monitor') this.unwatch();
       const scope = m.integrator ? this.copyScope : undefined;
       await this.pool.close(name);
       const result = scope && await removeCopy(m.cwd, scope);
@@ -355,7 +381,9 @@ export class Swarm {
     }
     const next = configured(loadConfig(this.ctx).models, name, this.access(), model);
     const goal = this.goalVersion;
-    await this.pool.close(name);
+    this.switching = name;
+    try { await this.pool.close(name); }
+    finally { this.switching = undefined; }
     this.assertActive();
     signal?.throwIfAborted();
     if (goal !== this.goalVersion || this.member(name) !== m) throw new Error(changed);
@@ -366,7 +394,9 @@ export class Swarm {
     m.state = 'waiting';
     this.board.update(m);
     if (name === 'narrator') this.narrate();
-    else if (!observer(name)) {
+    else if (name === 'monitor') {
+      if (!this.board.completed && this.board.tasks.length) this.watch();
+    } else {
       this.hubWork(name);
       this.pool.send(m, { kind: 'wake', text: 'Model switched. Resume your assignment if unfinished.' });
     }
@@ -408,7 +438,9 @@ export class Swarm {
     this.board.recipients(brief);
     const batch = admit(config, this.board.roster, [{ name, count, model }], access);
     if (workspace === 'copy') {
-      if (!integrator || observer(integrator) || this.member(integrator).readOnly) throw new Error('Name a live writable integrator for each copy.');
+      if (!integrator || !workspaceAccess(this.member(integrator), this.pi.getActiveTools()).writer) {
+        throw new Error('Name a live writable integrator for each copy.');
+      }
     } else if (integrator) throw new Error('Only a working copy needs an integrator.');
     const history = fork ? this.fork(fork) : undefined;
     const workers = batch.workers.map(settings => {
@@ -462,7 +494,7 @@ export class Swarm {
       // Mentions in the brief describe handoffs; do not dispatch them as additional work.
       const { post, warnings } = this.board.post(coordinator, `@${m.name} ${brief}`, undefined, 'brief');
       this.pool.send(m, { kind: 'public', post });
-      const tools = allowed(m.tools ?? [], parent, !!m.readOnly);
+      const { tools } = workspaceAccess(m, parent);
       lines.push(`Brief #${post.id} @${m.name}`, ...warnings, ...missing(m, { tools, skills: access.skills }));
     }
     return `${lines.join('\n')}\n${this.status()}`;
