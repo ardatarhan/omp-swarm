@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test';
 import * as zod from '@oh-my-pi/omptype/zod';
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from '@oh-my-pi/pi-coding-agent';
 import { Board } from '../src/board.ts';
+import { checkpoint } from '../src/context.ts';
 import type { Swarm } from '../src/swarm.ts';
 import { coordinatorTools, workerTools, type Command } from '../src/tools.ts';
 
@@ -116,6 +117,29 @@ test('a final post delivers status and wait together; only a saved checkpoint an
     const read = await call(tools, 'checkpoint', lookup);
     expect(read.details).toBeUndefined();
   }
+});
+
+test('standalone and embedded checkpoint saves can be read by their trimmed name after journal replay', async () => {
+  const tools = workerTools(pi, 'worker', async (name, args) =>
+    name === 'checkpoint' ? checkpoint([], args).content[0].text : 'posted');
+  for (const [name, stage] of [['  review  ', 'review'], [`  ${'a'.repeat(80)}tail  `, 'a'.repeat(80)]]) {
+    const input = { name, summary: '  complete  ' };
+    for (const toolName of ['checkpoint', 'post_to_board']) {
+      const result = await call(tools, toolName, toolName === 'checkpoint' ? input : { message: 'ready', checkpoint: input });
+      const entry = { role: 'toolResult' as const, toolName, toolCallId: 'test', timestamp: 0, isError: false,
+        details: result.details, content: [] };
+      expect(checkpoint([entry], { name: stage }).content[0].text).toBe('complete');
+      if (toolName === 'checkpoint') expect(result.content).toEqual([{ type: 'text', text: expect.stringContaining(stage) }]);
+    }
+  }
+});
+
+test('narrator summary limit counts Unicode code points, not UTF-16 units', async () => {
+  const tools = workerTools(pi, 'narrator', async () => 'published');
+  const full = '\u{10000}'.repeat(240);
+  const result = await call(tools, 'publish_overview', { running_summary: full, as_of_seq: 1 });
+  expect(result.content).toEqual([{ type: 'text', text: 'published' }]);
+  await expect(call(tools, 'publish_overview', { running_summary: full + 'x', as_of_seq: 1 })).rejects.toThrow(/running_summary/);
 });
 
 test('failed validation or cancellation never publishes, parks or creates an anchor', async () => {

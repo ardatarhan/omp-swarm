@@ -1,12 +1,12 @@
 import type { ZodLikeSchema } from '@oh-my-pi/omptype/zod';
 import type { ExtensionAPI, ToolDefinition } from '@oh-my-pi/pi-coding-agent';
 import { formatPost, stages } from './board.ts';
+import { checkpointAnchor, type Anchor } from './context.ts';
 import type { Swarm } from './swarm.ts';
 
 type Zod = ExtensionAPI['zod'];
 type Role = 'worker' | 'monitor' | 'narrator';
 type SchemaParams<Factory extends (z: Zod) => ZodLikeSchema<unknown>> = ReturnType<Factory>['infer'];
-type Anchor = SchemaParams<typeof checkpointParams>;
 export type Command = SchemaParams<typeof management>;
 
 function management(z: Zod) {
@@ -78,8 +78,8 @@ function toolFor(role: Role | 'coordinator') {
           const field = issue.path.map(String).join('.') || 'arguments';
           throw new Error(`${name}: ${field} ${issue.message.split(' (was ')[0]}`);
         }
-        const text = await run(name, parsed.data, signal);
         const anchor = checkpoint?.(parsed.data);
+        const text = await run(name, parsed.data, signal);
         return { content: [{ type: 'text', text }], details: anchor ? { anchor } : undefined };
       },
     };
@@ -110,14 +110,6 @@ export function coordinatorTools(pi: ExtensionAPI, get: () => Swarm): ToolDefini
   ];
 }
 
-function shortName(name: string) {
-  return name.slice(0, 80).replace(/\p{Surrogate}$/u, '');
-}
-
-function anchor({ name, summary }: Partial<Anchor>): Anchor | undefined {
-  return name && summary ? { name: shortName(name), summary: summary.trim() } : undefined;
-}
-
 export function workerTools(
   pi: ExtensionAPI, role: Role,
   invoke: (name: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<string>,
@@ -131,7 +123,7 @@ export function workerTools(
     read,
     tool('read_overview', 'Read the public plan and overview.', empty, invoke),
     tool('publish_overview', 'Publish a short public summary for the latest board sequence.', z.object({
-      running_summary: z.string().max(240).regex(/\S/, 'non-blank text'),
+      running_summary: z.string().refine(value => /^.{1,240}$/u.test(value.trim()), 'one line of 1–240 characters'),
       as_of_seq: z.number().int().min(0),
     }).strict(), invoke),
     wait,
@@ -139,15 +131,15 @@ export function workerTools(
   if (role === 'monitor') return [
     read, tool('post_to_board', postDescription, z.object(postFields(z)).strict(), invoke), wait,
   ];
-  const checkpoint = checkpointParams(z);
+  const stage = checkpointParams(z);
   return [
     read,
     tool('post_to_board', `${postDescription} Include checkpoint to save a stage and wait:true to end this turn.`, z.object({
-      ...postFields(z), checkpoint: checkpoint.optional(), wait: z.boolean().optional(),
-    }).strict(), invoke, args => args.checkpoint && anchor(args.checkpoint)),
+      ...postFields(z), checkpoint: stage.optional(), wait: z.boolean().optional(),
+    }).strict(), invoke, args => args.checkpoint && checkpointAnchor(args.checkpoint)),
     wait,
     tool('checkpoint', 'Save a finished stage before older tool results are shortened. Pass only name to read, or no arguments to list.',
-      checkpoint.partial().refine(args => !args.summary || !!args.name, 'a checkpoint name when saving a summary'),
-      (name, args, signal) => invoke(name, args.name && args.name.length > 80 ? { ...args, name: shortName(args.name) } : args, signal), anchor),
+      stage.partial().refine(args => !args.summary || !!args.name, 'a checkpoint name when saving a summary'),
+      invoke, checkpointAnchor),
   ];
 }
