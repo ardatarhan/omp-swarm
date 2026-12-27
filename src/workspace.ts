@@ -8,10 +8,19 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
-const session = randomUUID();
-const claimed = new Set<string>();
+const lease = randomUUID();
+const claimed = new Map<string, string>();
 const held = new Map<string, number>();
 const busy = new Set<string>();
+
+export type CopyScope = Readonly<{ sessionId: string; boardId: string }>;
+
+// Snapshot both identifiers before awaiting anything; neither a module instance
+// nor a PID distinguishes two teams sharing the same OMP host.
+function teamKey({ sessionId, boardId }: CopyScope): string {
+  if (!sessionId || !boardId) throw new Error("Copy ownership requires an OMP session and board");
+  return JSON.stringify([sessionId, boardId]);
+}
 
 export function copiesRoot(): string {
   return join(realpathSync(tmpdir()), `omp-swarm-${process.getuid?.() ?? "user"}`);
@@ -22,7 +31,8 @@ type Owner = {
   cwd: string;
   identity: string;
   pid: number;
-  session: string;
+  team: string;
+  lease: string;
 } & ({ branch: string; inventory?: never } | { branch?: never; inventory: string });
 
 type Removal = { removed: boolean; note: string };
@@ -76,9 +86,9 @@ async function exclusive<T>(dest: string, fn: () => Promise<T>): Promise<T> {
 }
 
 /** Acquire before starting a worker or tool. Release in finally only after all work settles. */
-export function holdCopy(cwd: string): () => void {
+export function holdCopy(cwd: string, scope: CopyScope): () => void {
   const dest = destination(cwd);
-  if (!dest || busy.has(dest) || !claimed.has(cwd)) throw new Error(`Cannot use working copy: ${cwd}`);
+  if (!dest || busy.has(dest) || claimed.get(cwd) !== teamKey(scope)) throw new Error(`Cannot use working copy: ${cwd}`);
   held.set(dest, (held.get(dest) ?? 0) + 1);
   let released = false;
   return () => {
@@ -94,16 +104,16 @@ async function save(dest: string, owner: Owner) {
   const draft = `${dest}.${randomUUID()}.tmp`;
   await writeFile(draft, JSON.stringify(owner), { flag: "wx", mode: 0o600 });
   await rename(draft, `${dest}.json`);
-  claimed.add(owner.cwd);
+  claimed.set(owner.cwd, owner.team);
 }
 
-async function ownerOf(dest: string, cwd: string, removed = false): Promise<Owner> {
+async function ownerOf(dest: string, cwd: string, team: string, removed = false): Promise<Owner> {
   const file = `${dest}.${removed ? "removed" : "json"}`;
   if (!(await lstat(file)).isFile()) throw new Error("Invalid ownership record");
   const record = JSON.parse(await readFile(file, "utf8"));
   if (record?.cwd !== cwd || typeof record.source !== "string" || !isAbsolute(record.source) ||
       inside(copiesRoot(), record.source) || typeof record.identity !== "string" ||
-      !Number.isSafeInteger(record.pid) || record.pid <= 0 || typeof record.session !== "string" ||
+      record.team !== team || !Number.isSafeInteger(record.pid) || record.pid <= 0 || typeof record.lease !== "string" ||
       (record.branch !== undefined
         ? record.branch !== basename(dest) || record.inventory !== undefined
         : typeof record.inventory !== "string" || !/^[0-9a-f]{64}$/.test(record.inventory) || cwd !== dest) ||
@@ -112,7 +122,7 @@ async function ownerOf(dest: string, cwd: string, removed = false): Promise<Owne
 }
 
 function ours(owner: Owner) {
-  return owner.pid === process.pid && owner.session === session;
+  return owner.pid === process.pid && owner.lease === lease;
 }
 
 function checkClaim(owner: Owner) {
@@ -187,8 +197,14 @@ async function seedGit(root: string, dest: string) {
     const stat = await lstat(path).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
     });
-    if (!stat || stat.isDirectory()) continue;
+    if (!stat) continue;
     if (await realpath(dirname(path)) !== dirname(path)) throw new Error(`Unsafe symlink in ${file}`);
+    if (stat.isDirectory()) {
+      // Git lists a populated gitlink or embedded repository as one opaque
+      // directory. Its children (including local edits) aren't in ls-files.
+      if ((await readdir(path)).length) throw new Error(`Cannot safely copy populated Git directory: ${file}`);
+      continue;
+    }
     const target = join(dest, file);
     await mkdir(dirname(target), { recursive: true });
     if (stat.isSymbolicLink()) await symlink(await readlink(path), target);
@@ -218,7 +234,7 @@ async function inventory(root: string, copyTo?: string) {
       if (stat.isDirectory()) {
         if (target) await mkdir(target, { mode: 0o700 });
         await visit(rel);
-        if (target) await chmod(target, stat.mode & 0o777);
+        if (target) await chmod(target, stat.mode & 0o7777);
       } else if (stat.isSymbolicLink()) {
         const link = await readlink(path);
         if (target) await symlink(link, target);
@@ -233,7 +249,8 @@ async function inventory(root: string, copyTo?: string) {
   return hash.digest("hex");
 }
 
-export async function workingCopy(cwd: string, name: string): Promise<{ cwd: string; branch?: string }> {
+export async function workingCopy(cwd: string, name: string, scope: CopyScope): Promise<{ cwd: string; branch?: string }> {
+  const team = teamKey(scope);
   const source = await realpath(cwd);
   const root = await projectRoot(source);
   if (root && !inside(root, source)) throw new Error("Source directory outside the repository");
@@ -242,7 +259,7 @@ export async function workingCopy(cwd: string, name: string): Promise<{ cwd: str
   const id = `omp-swarm-${label}-${randomUUID().replaceAll("-", "")}`;
   const dest = join(await privateRoot(), id);
   const path = root ? join(dest, relative(root, source)) : dest;
-  const base = { source, cwd: path, pid: process.pid, session };
+  const base = { source, cwd: path, pid: process.pid, team, lease };
   if (!root) {
     await mkdir(dest, { mode: 0o700 });
     try {
@@ -282,26 +299,28 @@ async function claim(dest: string, owner: Owner) {
   checkClaim(owner);
   if (owner.branch) await verifyWorktree(dest, owner);
   if (await realpath(owner.cwd) !== owner.cwd) throw new Error("Copy directory has changed");
-  if (!ours(owner)) await save(dest, { ...owner, pid: process.pid, session });
-  else claimed.add(owner.cwd);
+  if (!ours(owner)) await save(dest, { ...owner, pid: process.pid, lease });
+  else claimed.set(owner.cwd, owner.team);
 }
 
 /** Explicit recovery only: a dead PID permits a claim, never automatic deletion. */
-export async function claimCopy(cwd: string): Promise<void> {
+export async function claimCopy(cwd: string, scope: CopyScope): Promise<void> {
   const dest = destination(cwd);
   if (!dest) throw new Error(`Not a managed copy: ${cwd}`);
-  await exclusive(dest, async () => claim(dest, await ownerOf(dest, cwd)));
+  const team = teamKey(scope);
+  await exclusive(dest, async () => claim(dest, await ownerOf(dest, cwd, team)));
 }
 
 /** Call only after the worker has stopped. An unknown, busy or ambiguous copy is never deleted. */
-export async function removeCopy(cwd: string): Promise<Removal | undefined> {
+export async function removeCopy(cwd: string, scope: CopyScope): Promise<Removal | undefined> {
   const dest = destination(cwd);
   if (!dest) return;
+  const team = teamKey(scope);
   const kept = (reason: string) => ({ removed: false, note: `Kept ${cwd}: ${reason}` });
   try {
     return await exclusive(dest, async () => {
-      const owner = await ownerOf(dest, cwd);
-      if (!ours(owner) || !claimed.has(cwd)) return kept("owned by another session");
+      const owner = await ownerOf(dest, cwd, team);
+      if (!ours(owner) || claimed.get(cwd) !== team) return kept("owned by another session");
       if (owner.branch) {
         const root = await verifyWorktree(dest, owner);
         if (await git(dest, "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none")) {
@@ -337,22 +356,24 @@ export async function removeCopy(cwd: string): Promise<Removal | undefined> {
 }
 
 /** Do not infer completion by enumerating other sessions' records or testing their PIDs. */
-export async function sweepCopies(finished: Iterable<string> = []): Promise<string[]> {
+export async function sweepCopies(finished: Iterable<string>, { sessionId, boardId }: CopyScope): Promise<string[]> {
   const kept: string[] = [];
+  const scope = { sessionId, boardId };
   for (const cwd of finished) {
-    const result = await removeCopy(cwd);
+    const result = await removeCopy(cwd, scope);
     if (result && !result.removed) kept.push(result.note);
   }
   return kept;
 }
 
 /** Reclaim an existing worktree or recreate one that we demonstrably removed cleanly. */
-export async function reviveCopy(cwd: string, branch: string, source: string): Promise<void> {
+export async function reviveCopy(cwd: string, branch: string, source: string, scope: CopyScope): Promise<void> {
+  const team = teamKey(scope);
   const dest = destination(cwd);
   if (!dest || basename(dest) !== branch) throw new Error(`Not a managed worktree: ${cwd}`);
   await exclusive(dest, async () => {
     const removed = await missing(dest);
-    const owner = await ownerOf(dest, cwd, removed);
+    const owner = await ownerOf(dest, cwd, team, removed);
     if (owner.branch !== branch || owner.source !== await realpath(source)) throw new Error("Wrong copy source or branch");
     if (!removed) return claim(dest, owner);
     checkClaim(owner);
@@ -362,7 +383,7 @@ export async function reviveCopy(cwd: string, branch: string, source: string): P
     await git(root, "worktree", "add", ...(exists ? [dest, branch] : ["--no-track", "-b", branch, dest, "HEAD"]));
     try {
       await ensureNested(dest, cwd);
-      await save(dest, { ...owner, identity: await identity(dest), pid: process.pid, session });
+      await save(dest, { ...owner, identity: await identity(dest), pid: process.pid, lease });
     } catch (error) {
       await git(root, "worktree", "remove", dest);
       if (!exists) await git(root, "branch", "-d", branch);
