@@ -45,7 +45,6 @@ export class Mailbox {
     }
     this.queue.push(mail);
     if (!this.batch) {
-      this.failure = undefined;
       this.batch = Promise.withResolvers<Failure | undefined>();
       void this.drain();
     } else if (this.inline && this.aside && !this.sending && this.queue.length === 1 && mail.kind === 'public') {

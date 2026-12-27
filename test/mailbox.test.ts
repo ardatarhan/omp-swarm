@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { setImmediate } from 'node:timers/promises';
 import type { Post } from '../src/board.ts';
 import { Mailbox, type Mail } from '../src/mailbox.ts';
 
@@ -208,6 +209,24 @@ test('concurrent idle waiters share a failure without poisoning the next drain',
   box.push(assignment);
   await box.idle();
   expect(turns).toEqual(['private', 'public']);
+});
+
+test('a successful drain cannot erase an earlier failure no caller has observed', async () => {
+  const turns: string[] = [];
+  const box = new Mailbox(async mail => {
+    turns.push(mail.kind);
+    if (mail.kind === 'private') throw new Error('unobserved failure');
+  });
+  box.push({ kind: 'private', text: 'secret' });
+  await setImmediate();
+  expect(box.busy).toBe(false);
+  box.push(assignment);
+  await setImmediate();
+  expect(box.busy).toBe(false);
+  await expect(box.idle()).rejects.toThrow('unobserved failure');
+  box.push({ kind: 'wake', text: 'next' });
+  await box.idle();
+  expect(turns).toEqual(['private', 'public', 'wake']);
 });
 
 test('close and idle both observe a running turn failure', async () => {
