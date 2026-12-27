@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises';
-import { parseRateLimitReason } from '@oh-my-pi/pi-ai/error';
+import type { AssistantMessage } from '@oh-my-pi/pi-ai';
+import { Flag, is, isUsageLimitOutcome, parseRateLimitReason } from '@oh-my-pi/pi-ai/error';
 
 export type LimitKind = 'quota' | 'busy' | 'refused';
 
@@ -21,9 +22,19 @@ function providerLimit(errorMessage: string): LimitKind | undefined {
 }
 
 /** A transport failure can justify fallback after SDK retries, but never a shared provider hold. */
-export function limitKind(errorMessage: string): LimitKind | undefined {
-  const cause = errorMessage.replace(retryEnvelope, '');
-  return providerLimit(cause) ?? (transient.test(cause) ? 'busy' : undefined);
+export function limitKind(error: string | AssistantMessage): LimitKind | undefined {
+  if (typeof error === 'string') {
+    const cause = error.replace(retryEnvelope, '');
+    return providerLimit(cause) ?? (transient.test(cause) ? 'busy' : undefined);
+  }
+  if (error.stopReason !== 'error' || error.errorInternal || error.errorFromAgentLoop) return;
+  if (is(error.errorId, Flag.UsageLimit)) return 'quota';
+  const cause = (error.errorClassificationMessage ?? error.errorMessage ?? '').replace(retryEnvelope, '');
+  if (error.errorStatus === 402 && isUsageLimitOutcome(402, cause)) return 'quota';
+  const kind = providerLimit(cause);
+  if (kind) return kind;
+  if (is(error.errorId, Flag.Transient) || is(error.errorId, Flag.Timeout) ||
+      transient.test(cause) || (error.errorStatus !== undefined && [408, 429, 500, 502, 503, 504, 529].includes(error.errorStatus))) return 'busy';
 }
 
 export function isThrottled(errorMessage: string): boolean {
@@ -127,8 +138,8 @@ export class Limits {
   }
 
   /** After SDK retries settle, choose a worker-local fallback or return a safe pause reason. */
-  recover(current: string, models: readonly string[] | undefined, available: (id: string) => boolean, errorMessage: string, choose?: Choose): LimitDecision {
-    const failure = limitKind(errorMessage);
+  recover(current: string, models: readonly string[] | undefined, available: (id: string) => boolean, error: string | AssistantMessage, choose?: Choose): LimitDecision {
+    const failure = limitKind(error);
     if (!failure) return { reason: 'İşçi hatayla karşılaştı. Ayrıntılar yerel ajan geçmişinde.' };
     this.exhaust(current, failure);
     const kind = this.exhausted(current) ?? failure;

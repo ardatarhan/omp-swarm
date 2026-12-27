@@ -85,3 +85,51 @@ test('normal OMP chat stays untouched, then two disjoint writers start before th
     for (const request of workers) expect(request.tools.map(t => t.function.name)).not.toContain('task');
   } finally { release.resolve(); }
 }, 20000);
+
+test('a mention racing with park is delivered once; stop leaves independent Hub jobs running', async () => {
+  const running = Promise.withResolvers<void>();
+  const posted = Promise.withResolvers<void>();
+  const workerInput: string[] = [];
+  let step = 0;
+  await using cli = await launchOmp(['.', 'test/integration/neighbor.ts'], async request => {
+    const names = request.tools.map(t => t.function.name);
+    if (names.includes('swarm')) {
+      if (step++ === 0) return { tool: 'swarm', args: { action: 'add', name: 'ui', brief: 'Confirm form', readOnly: true } };
+      if (step === 2) {
+        await running.promise;
+        return { tool: 'post_to_board', args: { message: '@ui SelectorReady' } };
+      }
+      posted.resolve();
+      return { text: 'PostedWhileWorking' };
+    }
+    if (!names.includes('post_to_board')) return { text: 'RegularChat' };
+    workerInput.push(JSON.stringify(request.messages.filter(m => m.role === 'user').at(-1)));
+    if (workerInput.length === 1) {
+      running.resolve();
+      await posted.promise;
+      return { tool: 'post_to_board', args: { status: 'blocked', message: 'Waiting for selector', wait: true } };
+    }
+    return { tool: 'post_to_board', args: { status: 'done', message: 'FormVerified', wait: true } };
+  });
+  try {
+    await cli.screen(/fixture-parent/);
+    cli.send('/neighbor-start\r');
+    await cli.screen(/NeighborStarted/);
+    cli.send('/swarm Forma bak\r');
+    await cli.until('public mention delivered after park', () => workerInput.length >= 2);
+    await cli.screen(/1\/1 tamamlandı/);
+    cli.send('/swarm stop\r');
+    await cli.screen(/Ekibi durdur/);
+    cli.send('\r');
+    await cli.screen(/Ekip durdu/);
+    cli.send('/neighbor-status\r');
+    const jobs = await cli.event('jobs');
+    expect(jobs.owner).toBeTruthy();
+    expect(jobs.ids).toEqual([jobs.owner]);
+    expect(workerInput).toHaveLength(2);
+    expect(workerInput[1].split('SelectorReady')).toHaveLength(2);
+  } finally {
+    running.resolve();
+    posted.resolve();
+  }
+}, 20000);

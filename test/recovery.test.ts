@@ -2,6 +2,8 @@ import { expect, test } from 'bun:test';
 import type { AgentMessage } from '@oh-my-pi/pi-agent-core';
 import type { AssistantMessage, ToolResultMessage } from '@oh-my-pi/pi-ai';
 import { create, Flag } from '@oh-my-pi/pi-ai/error';
+import { SessionManager } from '@oh-my-pi/pi-coding-agent/session/session-manager';
+import { continuation, failedResult, OverflowBudget, seedBranch, workerCompaction } from '../src/worker-context.ts';
 import { Limits, isThrottled, limitKind, retryAfterMs } from '../src/limits.ts';
 import {
   anchorOf, checkpoint, checkpointAnchor, CheckpointReminder, compactionOf, contextTokens, isOverflow,
@@ -298,4 +300,139 @@ test('resume only the interrupted request; output limits and tool calls are not 
     contextWindow: 100_000, compact: async () => true, resume: async () => success,
   });
   expect(outcome).toEqual({ message: success, handoff: false });
+});
+
+test('terminal SDK quota metadata wins over an opaque display error without changing the message', () => {
+  const opaque = { ...overflow, errorMessage: 'Provider request failed: HTTP 402 (no body)', errorStatus: 402 };
+  const limits = new Limits();
+  const input = Object.freeze({ ...opaque, errorId: create(Flag.UsageLimit) });
+  const decision = limits.recover('a/m', ['a/m', 'b/m'], () => true, input);
+  expect(decision.kind).toBe('quota');
+  expect(decision.next).toBe('b/m');
+  expect(limitKind({ ...overflow, errorMessage: 'hidden', errorId: create(Flag.UsageLimit) })).toBe('quota');
+  expect(limitKind({ ...overflow, errorMessage: 'hidden', errorClassificationMessage: 'insufficient_quota' })).toBe('quota');
+  expect(limitKind({ ...overflow, errorMessage: '', errorStatus: 402 })).toBe('quota');
+  expect(limitKind(opaque)).toBe('quota');
+  expect(limitKind({ ...opaque, errorMessage: 'Subscription required for this endpoint' })).toBeUndefined();
+  expect(limitKind({ ...overflow, errorMessage: 'hidden', errorId: create(Flag.Transient) })).toBe('busy');
+});
+
+function branchFixture() {
+  const sessionManager = SessionManager.inMemory(process.cwd());
+  const agent = {
+    state: { messages: [] as AgentMessage[] },
+    replaceMessages(next: AgentMessage[]) { this.state.messages = next; },
+  };
+  return { sessionManager, agent };
+}
+
+const brief: AgentMessage = { role: 'user', timestamp: 1, content: 'Retain this inherited assignment.' };
+
+test('restored and forked public history survives SDK branch rebuild, including completed tool calls', () => {
+  const session = branchFixture();
+  const history = [brief, assistant('done'), result('done', 'already executed')];
+  seedBranch(session, history);
+  expect(session.sessionManager.buildSessionContext().messages).toEqual(history);
+  expect(session.agent.state.messages).toEqual(history);
+  const next = { role: 'user' as const, timestamp: 50, content: 'next' };
+  const id = session.sessionManager.appendMessage(next);
+  const summary = 'Previous assignment and completed work';
+  session.sessionManager.appendCompaction(summary, undefined, id, 5000);
+  const rebuilt = session.sessionManager.buildSessionContext().messages;
+  expect(JSON.stringify(rebuilt)).toContain(summary);
+  expect(rebuilt.at(-1)).toEqual(next);
+  const compacted = workerCompaction([...history, next], session.sessionManager.getBranch(), { summary, firstKeptEntryId: id });
+  expect(compacted?.from).toBe(3);
+  expect(compacted?.at).toBe(4);
+});
+
+test('a native display-only summary never replaces recoverable history; a full text compaction covers all', () => {
+  const session = branchFixture();
+  const history = [brief, assistant('a'), result('a', 'done')];
+  seedBranch(session, history);
+  const branch = session.sessionManager.getBranch();
+  const remote = { provider: 'p', compactionItem: { type: 'compaction', encrypted_content: 'opaque' }, replacementHistory: [] };
+  const summary = 'Remote context compacted';
+  const preserveData = { openaiRemoteCompaction: remote };
+  expect(workerCompaction(history, branch, { firstKeptEntryId: branch[1].id, summary, preserveData })).toBeUndefined();
+  session.sessionManager.appendCompaction(summary, undefined, branch[1].id, 12_000, { preserveData });
+  expect(workerCompaction(history, session.sessionManager.getBranch(), { firstKeptEntryId: branch[1].id, summary })).toBeUndefined();
+  const full = workerCompaction(history, branch, {
+    firstKeptEntryId: '', summary: 'All prior work', preserveData: { anthropicCompaction: { content: 'All prior work' } },
+  });
+  expect(full?.from).toBe(3);
+  expect(full?.summary).toBe('All prior work');
+});
+
+test('continuation removes failed assistant and unexecuted results together from active history and branch', () => {
+  const session = branchFixture();
+  const history = [brief, assistant('done'), result('done', 'completed once')];
+  seedBranch(session, history);
+  const failed: AssistantMessage = { ...assistant('bad'), stopReason: 'error', errorMessage: 'sensitive' };
+  const synthetic = { ...result('bad', 'sensitive'), isError: true,
+    details: { __synthetic: true, source: 'assistant_stop_error', executed: false, upstreamError: 'sensitive' } };
+  for (const message of [failed, synthetic]) {
+    session.agent.state.messages.push(message);
+    session.sessionManager.appendMessage(message);
+  }
+  expect(failedResult(synthetic)).toBe(true);
+  expect(failedResult({ ...synthetic, details: { ...synthetic.details, source: 'assistant_stop_aborted' } })).toBe(true);
+  expect(failedResult({ ...synthetic, details: { executed: true } })).toBe(false);
+  continuation(session);
+  expect(session.agent.state.messages).toEqual([brief, assistant('done'), result('done', 'completed once')]);
+  expect(session.sessionManager.buildSessionContext().messages).toEqual(session.agent.state.messages);
+  expect(JSON.stringify(session.sessionManager.getBranch())).not.toContain('sensitive');
+  session.agent.state.messages.push(assistant('incomplete'));
+  expect(() => continuation(session)).toThrow();
+});
+
+test('an automatic retry without a compaction event still counts; a new non-overflow failure can switch model', () => {
+  const budget = new OverflowBudget();
+  const session = {
+    autoCompactionEnabled: false, setAutoCompactionEnabled() { throw new Error('not enabled'); },
+    abortCompaction() { throw new Error('no compaction'); },
+  };
+  budget.beforeRequest();
+  budget.observe({ type: 'message_end', message: overflow }, session);
+  budget.beforeRequest();
+  expect(budget.retried).toBe(true);
+  budget.observe({ type: 'message_end', message: { ...overflow, errorMessage: 'insufficient_quota' } }, session);
+  expect(budget.retried).toBe(false);
+  budget.beforeRequest();
+  expect(budget.blocked).toBe(false);
+});
+
+test('SDK overflow and incomplete recovery spend the same request budget; allow the next successful tool turn', () => {
+  for (const reason of ['overflow', 'incomplete'] as const) {
+    const budget = new OverflowBudget();
+    const message: AssistantMessage = reason === 'overflow' ? overflow
+      : { ...assistant('cut', 'read', 99_000), stopReason: 'length', content: [] };
+    let aborted = false;
+    const session = {
+      model: { contextWindow: 100_000 }, autoCompactionEnabled: true,
+      setAutoCompactionEnabled(enabled: boolean) { this.autoCompactionEnabled = enabled; },
+      abortCompaction() { aborted = true; },
+    };
+    budget.beforeRequest();
+    budget.observe({ type: 'message_end', message }, session);
+    budget.observe({ type: 'auto_compaction_start', action: 'context-full', reason }, session);
+    budget.observe({ type: 'auto_compaction_end', action: 'context-full', result: undefined, willRetry: true, aborted: false }, session);
+    expect(budget.retried).toBe(true);
+    budget.beforeRequest();
+    budget.observe({ type: 'message_end', message }, session);
+    expect(session.autoCompactionEnabled).toBe(false);
+    budget.observe({ type: 'auto_compaction_start', action: 'context-full', reason }, session);
+    expect(aborted).toBe(true);
+    expect(() => budget.beforeRequest()).toThrow();
+    budget.reset();
+    expect(session.autoCompactionEnabled).toBe(true);
+    budget.observe({ type: 'auto_compaction_start', action: 'context-full', reason: 'threshold' }, session);
+    budget.observe({ type: 'auto_compaction_end', action: 'context-full', result: undefined, willRetry: true, aborted: false }, session);
+    expect(budget.retried).toBe(false);
+    budget.observe({ type: 'auto_compaction_start', action: 'context-full', reason }, session);
+    budget.observe({ type: 'auto_compaction_end', action: 'context-full', result: undefined, willRetry: true, aborted: false }, session);
+    budget.beforeRequest();
+    budget.observe({ type: 'message_end', message: assistant('progress') }, session);
+    expect(budget.retried).toBe(false);
+  }
 });

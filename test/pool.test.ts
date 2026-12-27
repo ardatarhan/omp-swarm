@@ -1,10 +1,10 @@
 import { expect, test } from 'bun:test';
 import * as zod from '@oh-my-pi/omptype/zod';
-import type { AgentMessage } from '@oh-my-pi/pi-agent-core';
+import type { AgentContext, AgentMessage } from '@oh-my-pi/pi-agent-core';
 import type { AssistantMessage } from '@oh-my-pi/pi-ai';
-import type { AgentSessionEvent, CustomTool } from '@oh-my-pi/pi-coding-agent';
+import { SessionManager, Settings, type AgentSessionEvent, type CustomTool } from '@oh-my-pi/pi-coding-agent';
 import { Board, type Member } from '../src/board.ts';
-import type { openWorker, Worker, WorkerOptions } from '../src/host.ts';
+import { restrictedTools, type openWorker, type Worker, type WorkerOptions } from '../src/host.ts';
 import { WorkerPool } from '../src/pool.ts';
 import { Swarm } from '../src/swarm.ts';
 
@@ -13,6 +13,7 @@ type Request = {
   invoke(name: string, args?: Record<string, unknown>, signal?: AbortSignal): Promise<string>;
   emit(message: AgentMessage): void;
   event(event: AgentSessionEvent): void;
+  beforeModel(dispatched?: boolean): Promise<AgentMessage[]>;
 };
 function reply(text: string, failed = false): AssistantMessage {
   return {
@@ -50,39 +51,54 @@ function team(step: (request: Request) => Promise<void>) {
     let model = opts.model!;
     let direct: boolean | undefined;
     let notify: ((event: AgentSessionEvent) => void) | undefined;
+    let beforeModel: ((signal: AbortSignal | undefined, context: AgentContext) => void | Promise<void>) | undefined;
+    const sessionManager = SessionManager.inMemory(opts.cwd);
     const session = {
       get model() { return model; },
       agent: {
         state: { get messages() { return messages; } },
         replaceMessages(next: AgentMessage[]) { messages = next; },
-        addBeforeModelCallHook() { return () => {}; },
+        appendMessage(message: AgentMessage) { messages.push(message); },
+        addBeforeModelCallHook(hook: typeof beforeModel) { beforeModel = hook; return () => { beforeModel = undefined; }; },
       },
-      sessionManager: { getLeafId: () => null, resetLeaf() {}, getBranch: () => [] },
+      sessionManager,
+      buildDisplaySessionContext() { return sessionManager.buildSessionContext(); },
+      replaceMessagesFromSessionContext(next: AgentMessage[]) { messages = next; },
       subscribe(listener: typeof notify) { notify = listener; return () => { notify = undefined; }; },
       async setModelTemporary(next: typeof model) { model = next; },
       async compact() { compactions++; return { summary: 'prior', firstKeptEntryId: 'k', tokensBefore: 50000 }; },
+      getActiveToolNames: () => opts.tools,
       getEvalBridgeToolNames: () => ['read', 'bash'],
       getToolForEvalBridge(tool: string) {
         return { name: tool, parameters: zod.object({ path: zod.string() }),
-          async execute(_id: string, args: { path: string }) {
+          async execute(_id: string, args: { path: string }, _signal: AbortSignal, _update: unknown, ctx?: { toolNames: string[] }) {
+            if (tool === 'bash' && ctx?.toolNames?.includes('read')) throw new Error('Use read instead');
             executed.push(`${tool}:${args.path}`);
             return { content: [{ type: 'text', text: args.path }], details: {} };
           } };
       },
     } as unknown as Worker['session'];
     const worker: Worker = {
-      session, hubId: name, get direct() { return direct; }, permits: tool => tool === 'read',
+      session, hubId: name, get direct() { return direct; }, permits: tool => opts.tools.includes(tool),
       async run(text, privateTurn) {
         direct = privateTurn;
         const release = await opts.beforeTurn?.(privateTurn, stop.signal);
         function emit(message: AgentMessage) {
           messages.push(message);
+          if (message.role === 'user' || message.role === 'assistant' || message.role === 'toolResult') sessionManager.appendMessage(message);
+          notify?.({ type: 'message_end', message });
           opts.onMessage?.(message, privateTurn);
         }
         try {
           if (text) emit({ role: 'user', content: text, timestamp: 1 });
           const request: Request = { name, text, direct: privateTurn, signal: stop.signal, model: model.id, messages: messages.slice(), emit,
             event(event) { notify?.(event); },
+            async beforeModel(dispatched = true) {
+              const context: AgentContext = { systemPrompt: [], messages: messages.slice() };
+              await beforeModel?.(stop.signal, context);
+              if (dispatched && !opts.shouldPark?.()) notify?.({ type: 'message_start', message: reply('') });
+              return context.messages;
+            },
             async invoke(toolName, args = {}, signal = stop.signal) {
               const tool = opts.customTools?.find(t => t.name === toolName) as CustomTool | undefined;
               if (!tool) throw new Error(`Unavailable: ${toolName}`);
@@ -92,6 +108,7 @@ function team(step: (request: Request) => Promise<void>) {
               return result.content.map(part => part.type === 'text' ? part.text : '').join('');
             },
           };
+          request.messages = await request.beforeModel();
           requests.push(request);
           await step(request);
         } catch (error) {
@@ -99,7 +116,10 @@ function team(step: (request: Request) => Promise<void>) {
           throw error;
         } finally { release?.(); direct = undefined; }
       },
-      async aside() { throw new Error('not streaming'); },
+      async aside(text) {
+        // OMP accepts an aside even when the next step will be a parked boundary.
+        messages.push({ role: 'user', content: text, attribution: 'agent', timestamp: 1 });
+      },
       async close() { stop.abort(); },
     };
     hosts.set(name, worker);
@@ -121,6 +141,121 @@ function team(step: (request: Request) => Promise<void>) {
   }
   return { board, pool, send, add, hosts, options, requests, executed, hubWork, swarm, open, get compactions() { return compactions; } };
 }
+
+for (const boundary of ['swarm_wait', 'post_to_board', 'model', 'read_board', 'retry'] as const) {
+  test(`pending mention is delivered exactly once across ${boundary}`, async () => {
+    const modelInputs: string[] = [];
+    const t = team(async r => {
+      modelInputs.push(r.text!);
+      if (t.requests.length > 1) return;
+      t.send(m, 'next-42');
+      await Promise.resolve();
+      await Promise.resolve();
+      if (m.delivered?.includes(2)) throw new Error('A queued input is not a receipt');
+      if (boundary === 'post_to_board') await r.invoke(boundary, { message: 'ready', wait: true });
+      else if (boundary === 'swarm_wait') await r.invoke(boundary);
+      else if (boundary === 'read_board') await r.invoke(boundary);
+      else if (boundary === 'retry') await r.beforeModel(false);
+      const context = await r.beforeModel();
+      if (!t.options.get('ui')!.shouldPark?.()) modelInputs.push(JSON.stringify(context));
+    });
+    const m = t.add('ui');
+    t.send(m);
+    await t.pool.idle(m.name);
+    expect(m.state).toBe('waiting');
+    expect(modelInputs.join(' ').match(/next-42/g)).toHaveLength(1);
+    expect(JSON.stringify(t.board.history.get('ui')).match(/next-42/g)).toHaveLength(1);
+    expect(t.requests.length).toBe(boundary === 'swarm_wait' || boundary === 'post_to_board' ? 2 : 1);
+    expect(t.board.read(m)).not.toContain('next-42');
+    await t.pool.close();
+  });
+}
+
+test('a public Hub followup may read a post while the mailbox waits for its release', async () => {
+  let page = '';
+  const t = team(async r => {
+    if (r.text !== 'peer') return;
+    t.send(m, 'already read');
+    page = await r.invoke('read_board');
+  });
+  const m = t.add('ui');
+  t.send(m);
+  await t.pool.idle(m.name);
+  await t.hosts.get(m.name)!.run('peer', false);
+  await t.pool.idle(m.name);
+  expect(page).toContain('already read');
+  expect(t.requests).toHaveLength(2);
+  await t.pool.close();
+});
+
+test('a reopened worker has a real SDK branch for compaction and restores it after a private turn', async () => {
+  const t = team(async r => { r.emit(reply(r.direct ? 'private response' : 'complete')); });
+  const m = t.add('ui');
+  t.board.record({ type: 'history', name: m.name, messages: [
+    { role: 'user', content: 'original assignment', timestamp: 0 },
+    reply('previous work'),
+  ] });
+  t.pool.send(m, { kind: 'private', text: 'private question' });
+  await t.pool.idle(m.name);
+  const { session } = t.hosts.get(m.name)!;
+  const branch = JSON.stringify(session.sessionManager.getBranch());
+  expect(branch).toContain('original assignment');
+  expect(branch).toContain('previous work');
+  expect(branch).not.toContain('private');
+  t.send(m);
+  await t.pool.idle(m.name);
+  expect(JSON.stringify(t.requests[1].messages)).toContain('previous work');
+  expect(JSON.stringify(t.requests[1].messages)).not.toContain('private');
+  await t.pool.close();
+});
+
+test('private read_board pages advance independently from the shared member cursor', async () => {
+  const pages: string[] = [];
+  const t = team(async r => {
+    pages.push(await r.invoke('read_board', { limit: 1 }), await r.invoke('read_board', { limit: 1 }));
+  });
+  const m = t.add('ui');
+  t.board.post('coordinator', 'first-1');
+  t.board.post('coordinator', 'second-2');
+  t.pool.send(m, { kind: 'private', text: 'inspect' });
+  await t.pool.idle(m.name);
+  expect(pages[0]).toContain('first-1');
+  expect(pages[1]).toContain('second-2');
+  expect(t.board.read(m)).toContain('first-1');
+  await t.pool.close();
+});
+
+test('batch keeps the child tool context needed by bash interception', async () => {
+  let error = '';
+  const t = team(async r => {
+    try { await r.invoke('batch', { calls: [{ name: 'bash', args: { path: 'cat file' } }] }); }
+    catch (e) { error = (e as Error).message; }
+  });
+  t.send(t.add('api', { codemode: true, tools: ['read', 'bash'] }));
+  await t.pool.idle('api');
+  expect(error).toBe('Use read instead');
+  expect(t.executed).toEqual([]);
+  await t.pool.close();
+});
+
+test('policy removal of every mutation leaves only guarded inspection and no writer reservation', async () => {
+  const denied = Settings.isolated({ 'tools.approval': { edit: 'deny' } });
+  let error = '';
+  const t = team(async r => {
+    try { await r.invoke('read', { path: '../outside' }); }
+    catch (e) { error = (e as Error).message; }
+  });
+  const m = t.add('ui', { tools: ['read', 'edit'], paths: ['../invalid-claim'] });
+  const pool = new WorkerPool(t.swarm as unknown as Swarm, (ctx, options) => {
+    const effective = restrictedTools(options, denied);
+    return t.open(ctx, { ...options, tools: effective.toolNames, customTools: effective.customTools });
+  });
+  pool.send(m, { kind: 'wake', text: 'inspect' });
+  await pool.idle(m.name);
+  expect(m.state).toBe('waiting');
+  expect(error).toMatch(/workspace.*traversal/i);
+  await pool.close();
+});
 
 test('a private turn cannot publish, consume a queued call, or leak into a later public context', async () => {
   const blocked: string[] = [];
@@ -274,6 +409,53 @@ test('quota continuation never re-prompts or replays a finished tool; coordinato
   expect(m).toMatchObject({ model: 'p/two', state: 'waiting' });
   expect(t.swarm.ctx.model.id).toBe('one');
   expect(JSON.stringify(t.requests[1].messages)).not.toContain('RAW');
+  await t.pool.close();
+});
+
+test('SDK HTTP 402 switches model without passing an unexecuted failed tool pair to the next provider', async () => {
+  const t = team(async r => {
+    if (r.model !== 'one') { r.emit(reply('completed')); return; }
+    const failed = reply('Provider request failed: HTTP 402 (no body)', true);
+    failed.errorStatus = 402;
+    failed.content = [{ type: 'toolCall', id: 'never-run', name: 'bash', arguments: {} }];
+    r.emit(failed);
+    r.emit({
+      role: 'toolResult', toolName: 'bash', toolCallId: 'never-run',
+      content: [{ type: 'text', text: 'upstream raw error' }], isError: true, timestamp: 1,
+      details: { __synthetic: true, source: 'assistant_stop_error', executed: false },
+    });
+    throw new Error(failed.errorMessage);
+  });
+  const m = t.add('ui', { models: ['p/one', 'p/two'] });
+  t.send(m);
+  await t.pool.idle(m.name);
+  expect(t.requests.map(r => r.model)).toEqual(['one', 'two']);
+  expect(JSON.stringify(t.requests[1].messages)).not.toContain('never-run');
+  expect(JSON.stringify(t.hosts.get(m.name)!.session.sessionManager.getBranch())).not.toContain('never-run');
+  expect(JSON.stringify(t.board.history.get(m.name))).not.toContain('upstream raw error');
+  expect(m.state).toBe('waiting');
+  await t.pool.close();
+});
+
+test('the SDK request hook blocks a third call during an incomplete-context retry', async () => {
+  let requests = 0;
+  const t = team(async r => {
+    requests++;
+    r.emit(reply('prompt is too long', true));
+    r.event({ type: 'auto_compaction_start', action: 'context-full', reason: 'incomplete' });
+    r.event({ type: 'auto_compaction_end', action: 'context-full', aborted: false, result: undefined, willRetry: true });
+    await r.beforeModel();
+    requests++;
+    r.emit(reply('prompt is too long', true));
+    await r.beforeModel();
+    requests++;
+  });
+  const m = t.add('ui');
+  t.send(m);
+  await t.pool.idle(m.name);
+  expect(requests).toBe(2);
+  expect(t.compactions).toBe(0);
+  expect(m.state).toBe('paused');
   await t.pool.close();
 });
 

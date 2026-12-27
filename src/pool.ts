@@ -1,18 +1,19 @@
 import { readFileSync } from 'node:fs';
 import type { AgentMessage } from '@oh-my-pi/pi-agent-core';
-import type { AssistantMessage } from '@oh-my-pi/pi-ai';
+import type { AssistantMessage, UserMessage } from '@oh-my-pi/pi-ai';
 import type { CustomTool } from '@oh-my-pi/pi-coding-agent';
 import { batchTool } from './batch.ts';
 import { Board, formatPost, observer, type Member, type Post, type Stage } from './board.ts';
 import { canonical, Claims } from './claims.ts';
 import { leastUsed } from './config.ts';
-import { anchorOf, checkpoint, CheckpointReminder, compactionOf, contextTokens, isOverflow, recoverOverflow, thin } from './context.ts';
+import { anchorOf, checkpoint, CheckpointReminder, contextTokens, isOverflow, recoverOverflow, thin } from './context.ts';
 import { allowed, openWorker, type Worker } from './host.ts';
 import { Limits } from './limits.ts';
 import { Mailbox, type Mail } from './mailbox.ts';
 import { readOnlyTools } from './readonly.ts';
 import type { Swarm } from './swarm.ts';
 import { workerTools } from './tools.ts';
+import { continuation, failedResult, OverflowBudget, seedBranch, workerCompaction } from './worker-context.ts';
 import { claimCopy, holdCopy, reviveCopy } from './workspace.ts';
 
 const workspace = ['read', 'grep', 'find', 'edit', 'write', 'bash'];
@@ -33,10 +34,6 @@ function instructions(m: Member, readOnly: boolean) {
     return `${common}\n${skill.replace(/^---\n[\s\S]*?\n---\s*/, '')}`;
   }
   return `${common} Stay within your assignment and respect project instructions. No commits or pushes unless explicitly requested by the user. Read the board for prior decisions. Coordinate with @mentions. Report blockers, handoffs and verified results to @coordinator via post_to_board. Include evidence, status and wait:true when finished. Use swarm_wait alone if nothing to report. Save finished stages and necessary facts with checkpoint; do not repeat completed tools. ${readOnly ? 'Read-only. Inspect only the project and listed skill files.' : ''}`;
-}
-
-function publicMessage(message: AgentMessage) {
-  return !('swarmPrivate' in message);
 }
 
 export class WorkerPool {
@@ -81,12 +78,12 @@ class Job {
   private worker?: Worker;
   private closing?: Promise<void>;
   private hub?: { promise: Promise<void>; resolve(): void; error?: Error };
-  private writer = false;
+  private aside?: { post: Post; staged?: UserMessage; accept(): void; retry(): void };
+  private privateReader?: { board: Board; member: Member };
   private mail?: Mail;
   private parked = false;
   private last?: AssistantMessage;
-  private autoRetried = false;
-  private overflowCompaction = false;
+  private readonly budget = new OverflowBudget();
   private alerted = false;
   private reason = failed;
   private privateLeaf?: string | null;
@@ -99,13 +96,34 @@ class Job {
     private readonly limits: Limits,
   ) {
     this.box = new Mailbox(mail => this.run(mail), async post => {
-      if (!this.live || this.worker?.direct !== false || this.hub) throw new Error('No public turn');
-      await this.worker.aside(formatPost(post));
+      if (!this.live || this.worker?.direct !== false || this.hub || !this.mail || this.parked) throw new Error('No public turn');
+      // OMP's passive aside queue can accept input even when the current step ends in wait.
+      // Hold the FIFO head until the model actually starts its next response.
+      const { promise, resolve, reject } = Promise.withResolvers<void>();
+      this.aside = { post, accept: resolve, retry: () => reject(new Error('Turn ended before delivery')) };
+      await promise;
     }, {
-      seen: post => post.id <= m.cursor || !!m.delivered?.includes(post.id) || !!swarm.board.shown.get(m.name)?.has(post.id),
+      seen: post => this.seen(post),
       delivered: post => { if (this.live) swarm.board.delivered(m, [post.id]); },
       onError: (error, mail) => this.pause(error, mail.kind === 'private'),
     });
+  }
+
+  private seen(post: Post) {
+    const { m } = this;
+    return post.id <= m.cursor || !!m.delivered?.includes(post.id) || !!this.swarm.board.shown.get(m.name)?.has(post.id);
+  }
+
+  private acceptAside() {
+    const aside = this.aside;
+    if (!aside?.staged || this.parked) return;
+    const { session } = this.worker!;
+    session.sessionManager.appendMessage(aside.staged);
+    session.agent.appendMessage(aside.staged);
+    this.message(aside.staged, false);
+    this.swarm.board.delivered(this.m, [aside.post.id]);
+    this.aside = undefined;
+    aside.accept();
   }
 
   private get live() {
@@ -178,7 +196,6 @@ class Job {
     const { ctx, pi } = swarm;
     const role = m.name === 'monitor' || m.name === 'narrator' ? m.name : 'worker';
     const { tools, writer } = workspaceAccess(m, pi.getActiveTools());
-    this.writer = writer;
     const readOnly = !writer;
     const skills = role === 'worker' ? ctx.skills.filter(skill => m.skills?.includes(skill.name)) : [];
     const customTools: CustomTool[] = workerTools(pi, role, (name, args, signal) => this.invoke(name, args, signal));
@@ -194,7 +211,8 @@ class Job {
     const worker = await this.open(ctx, {
       name: m.name, brief: instructions(m, readOnly), cwd: m.cwd, model, thinkingLevel: m.level,
       tools, parentTools: () => pi.getActiveTools(), readOnly, customTools, skills, contextFiles: [],
-      guardedTools: readOnly ? readOnlyTools(m.cwd, skills.map(skill => skill.filePath), tools) : undefined,
+      // Host approval can remove every mutation even when the role requested a writer.
+      guardedTools: readOnlyTools(m.cwd, skills.map(skill => skill.filePath), tools),
       onOperator: text => this.steer(text, true),
       onPeer: (text, from) => this.steer(`From ${from}: ${text}`, false),
       onMessage: (message, direct) => this.message(message, direct),
@@ -211,28 +229,46 @@ class Job {
     }
     this.worker = worker;
     const { session } = worker;
-    const history = swarm.board.context(m.name).filter(publicMessage);
-    if (history.length) session.agent.replaceMessages(history);
+    const history = swarm.board.context(m.name);
+    if (history.length) seedBranch(session, history);
     this.cleanup.push(session.subscribe(event => {
       if (!this.live) return;
+      if (event.type === 'message_start' && event.message.role === 'assistant' &&
+          event.message.stopReason !== 'error' && event.message.stopReason !== 'aborted') this.acceptAside();
       if (event.type === 'tool_execution_start') swarm.workerTool(m.name, event.toolName);
       if (event.type === 'auto_retry_start') this.limits.observeRetry(session.model!.provider, event);
-      if (event.type === 'auto_compaction_start') this.overflowCompaction = event.reason === 'overflow';
-      if (event.type === 'auto_compaction_end' || event.type === 'manual_compaction_end') {
-        if (event.type === 'auto_compaction_end' && this.overflowCompaction && event.willRetry) this.autoRetried = true;
-        if (event.result && !event.aborted && worker.direct !== true && this.privateLeaf === undefined) {
-          this.compacted(event.result.firstKeptEntryId, event.result.summary);
-        }
+      this.budget.observe(event, session);
+      if ((event.type === 'auto_compaction_end' || event.type === 'manual_compaction_end') &&
+          event.result && !event.aborted && worker.direct !== true && this.privateLeaf === undefined) {
+        const history = swarm.board.history.get(m.name);
+        if (!history) return;
+        const compaction = workerCompaction(history, session.sessionManager.getBranch(), event.result);
+        if (!compaction) return;
+        swarm.board.record({ type: 'compact', name: m.name, compaction });
+        this.reminder.reset();
       }
     }), session.agent.addBeforeModelCallHook(async (signal, context) => {
       if (!this.live || this.parked) return;
+      this.budget.beforeRequest();
       await this.limits.wait(session.model!.provider, 0, signal, ms => {
         if (this.live) {
           m.activity = `Sağlayıcı bekleniyor: ${Math.ceil(ms / 1000)} s`;
           swarm.board.update(m);
         }
       });
-      if (observer(m.name) || worker.direct) return;
+      if (!this.live || this.parked || worker.direct !== false) return;
+      const aside = this.aside;
+      if (aside) {
+        if (this.seen(aside.post)) {
+          this.aside = undefined;
+          aside.accept();
+        } else {
+          // A failed provider attempt can rebuild its context before an assistant response begins.
+          aside.staged ??= { role: 'user', content: formatPost(aside.post), attribution: 'agent', timestamp: Date.now() };
+          if (!context.messages.includes(aside.staged)) context.messages.push(aside.staged);
+        }
+      }
+      if (observer(m.name)) return;
       const reminder = this.reminder.check(contextTokens(context.messages));
       context.messages = thin(context.messages);
       if (reminder) context.messages = [...context.messages, { role: 'user', content: reminder, attribution: 'agent', timestamp: Date.now() }];
@@ -245,7 +281,7 @@ class Job {
   }
 
   private message(message: AgentMessage, direct: boolean) {
-    if (!this.live) return;
+    if (!this.live || failedResult(message)) return;
     if (message.role === 'assistant') {
       this.last = message;
       if (message.stopReason === 'error' || message.stopReason === 'aborted' || isOverflow(message, this.contextWindow)) return;
@@ -255,22 +291,6 @@ class Job {
     if (message.role === 'user' && this.mail?.kind === 'public') board.delivered(this.m, [this.mail.post.id]);
     const local = direct ? { ...message, swarmPrivate: true } : message;
     board.record({ type: 'history', name: this.m.name, messages: [local] });
-  }
-
-  private compacted(firstKept: string, summary: string) {
-    const { board } = this.swarm;
-    const history = board.history.get(this.m.name);
-    if (!history) return;
-    const branch = this.worker!.session.sessionManager.getBranch();
-    const index = branch.findIndex(entry => entry.id === firstKept);
-    if (index < 0) return;
-    const first = branch.find((entry, i) => i >= index && entry.type === 'message');
-    if (first?.type !== 'message') return;
-    const from = history.findLastIndex(message => publicMessage(message) && message.role === first.message.role && message.timestamp === first.message.timestamp);
-    const compaction = compactionOf(history, from, summary);
-    if (!compaction) return;
-    board.record({ type: 'compact', name: this.m.name, compaction });
-    this.reminder.reset();
   }
 
   private async beforeTurn(direct: boolean, signal: AbortSignal) {
@@ -290,7 +310,7 @@ class Job {
       if (hub) void this.endHub(direct);
     };
     try {
-      if (this.writer && m.integrator == null) {
+      if (m.integrator == null && ['edit', 'write', 'bash'].some(name => this.worker!.permits(name))) {
         const paths = await Promise.all((m.paths ?? []).map(path => canonical(m.cwd, path)));
         release = await this.claims.acquire(paths, signal);
       }
@@ -317,7 +337,9 @@ class Job {
 
   private resetTurn() {
     this.last = undefined;
-    this.autoRetried = this.overflowCompaction = this.alerted = false;
+    this.privateReader = undefined;
+    this.budget.reset();
+    this.alerted = false;
     this.reason = failed;
   }
 
@@ -343,10 +365,10 @@ class Job {
   // A private conversation stays in local history, not in the SDK branch used by public calls or summaries.
   private restorePublic() {
     if (this.privateLeaf === undefined || !this.live) return;
-    const { sessionManager, agent } = this.worker!.session;
-    if (this.privateLeaf === null) sessionManager.resetLeaf();
-    else sessionManager.branch(this.privateLeaf);
-    agent.replaceMessages(this.swarm.board.context(this.m.name).filter(publicMessage));
+    const { session } = this.worker!;
+    if (this.privateLeaf === null) session.sessionManager.resetLeaf();
+    else session.sessionManager.branch(this.privateLeaf);
+    session.replaceMessagesFromSessionContext(session.buildDisplaySessionContext().messages);
     this.privateLeaf = undefined;
   }
 
@@ -361,9 +383,9 @@ class Job {
         const { after, limit, latest } = args as { after?: number; limit?: number; latest?: boolean };
         if (direct) {
           // A private read must not acknowledge a public mention waiting in the FIFO.
-          const view = new Board();
-          view.posts = board.posts;
-          return view.read({ ...m }, after, limit, latest);
+          const view = this.privateReader ??= { board: new Board(), member: { ...m } };
+          view.board.posts = board.posts;
+          return view.board.read(view.member, after, limit, latest);
         }
         if (this.mail?.kind === 'public') board.delivered(m, [this.mail.post.id]);
         return board.read(m, after, limit, latest);
@@ -408,8 +430,9 @@ class Job {
   }
 
   private async run(mail: Mail) {
-    if (this.hub) await this.hub.promise;
+    while (this.hub) await this.hub.promise;
     if (!this.live || this.m.state === 'paused') throw new Error('Inactive worker');
+    if (mail.kind === 'public' && this.seen(mail.post)) return;
     this.mail = mail;
     this.resetTurn();
     try {
@@ -431,6 +454,9 @@ class Job {
       }
       await this.request(worker, text, mail.kind === 'private');
     } finally {
+      // Do not await the receipt here: Mailbox joins it only after this run settles.
+      this.aside?.retry();
+      this.aside = undefined;
       this.restorePublic();
       this.mail = undefined;
     }
@@ -453,48 +479,45 @@ class Job {
       signal.throwIfAborted();
       return this.last as AssistantMessage | undefined;
     };
-    const resume = () => {
-      // Never let SDK continuation replay a tool-calling assistant tail or a failed partial reply.
-      const messages = session.agent.state.messages;
-      const last = messages.at(-1);
-      if (last?.role === 'assistant') {
-        if (last.stopReason !== 'error' && !isOverflow(last, this.contextWindow)) throw new Error('Unsafe continuation');
-        session.agent.replaceMessages(messages.slice(0, -1));
+    try {
+      let last = text === undefined ? this.last : await attempt(text);
+      for (;;) {
+        if (this.budget.blocked || isOverflow(last, this.contextWindow)) {
+          this.reason = handoff;
+          if (this.budget.blocked) throw failure ?? new Error(last?.errorMessage ?? handoff);
+          const result = await recoverOverflow(last, {
+            signal, contextWindow: this.contextWindow, alreadyRetried: this.budget.retried,
+            compact: async () => {
+              continuation(session, this.contextWindow);
+              const result = await session.compact(undefined, { signal, suppressContinuation: true });
+              return !!result.summary.trim();
+            },
+            resume: () => {
+              this.budget.retried = true;
+              return attempt();
+            },
+          });
+          if (result.handoff || this.budget.blocked) throw failure ?? new Error(this.last?.errorMessage ?? handoff);
+          last = this.last;
+          this.reason = failed;
+        }
+        if (!failure && last?.stopReason !== 'error') return;
+        const error = last?.errorMessage ?? (failure instanceof Error ? failure.message : String(failure));
+        const { find, available, choose } = this.modelChoices();
+        limits.observeRetry(session.model!.provider, { errorMessage: last?.errorClassificationMessage ?? error });
+        const decision = limits.recover(m.model, m.models, available, last?.stopReason === 'error' ? last : error, choose);
+        this.reason = decision.reason;
+        if (!decision.next) throw failure ?? new Error(error);
+        continuation(session, this.contextWindow);
+        await session.setModelTemporary(find(decision.next)!, m.level);
+        signal.throwIfAborted();
+        if (!this.live) return;
+        m.model = decision.next;
+        swarm.board.update(m);
+        last = await attempt();
       }
-      if (session.agent.state.messages.at(-1)?.role === 'assistant') throw new Error('Incomplete tool batch');
-      return attempt();
-    };
-    let last = text === undefined ? this.last : await attempt(text);
-    let compacted = false;
-    for (;;) {
-      if (isOverflow(last, this.contextWindow)) {
-        this.reason = handoff;
-        const result = await recoverOverflow(last, {
-          signal, contextWindow: this.contextWindow, alreadyRetried: this.autoRetried || compacted,
-          compact: async () => {
-            compacted = true;
-            const result = await session.compact(undefined, { signal, suppressContinuation: true });
-            return !!result.summary.trim();
-          },
-          resume,
-        });
-        if (result.handoff) throw failure ?? new Error(last?.errorMessage ?? handoff);
-        last = this.last;
-        this.reason = failed;
-      }
-      if (!failure && last?.stopReason !== 'error') return;
-      const error = last?.errorMessage ?? (failure instanceof Error ? failure.message : String(failure));
-      const { find, available, choose } = this.modelChoices();
-      limits.observeRetry(session.model!.provider, { errorMessage: error });
-      const decision = limits.recover(m.model, m.models, available, error, choose);
-      this.reason = decision.reason;
-      if (!decision.next) throw failure ?? new Error(error);
-      await session.setModelTemporary(find(decision.next)!, m.level);
-      signal.throwIfAborted();
-      if (!this.live) return;
-      m.model = decision.next;
-      swarm.board.update(m);
-      last = await resume();
+    } finally {
+      this.budget.reset();
     }
   }
 }

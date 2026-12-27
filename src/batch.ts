@@ -11,7 +11,7 @@ export function batchTool(pi: ExtensionAPI, names: readonly string[], current: (
     name: 'batch', label: 'Batch', loadMode: 'essential', parameters,
     description: 'Run up to 16 named workspace calls sequentially, with the same arguments as direct calls. Stops on error.',
     approval: names.includes('bash') ? 'exec' : names.some(n => n === 'write' || n === 'edit') ? 'write' : 'read',
-    async execute(id, input, _onUpdate, _ctx, signal) {
+    async execute(id, input, _onUpdate, ctx, signal) {
       const { calls } = parameters.parse(input);
       function resolve(name: string) {
         signal?.throwIfAborted();
@@ -28,8 +28,15 @@ export function batchTool(pi: ExtensionAPI, names: readonly string[], current: (
         return { name, id: call.id, args: validateAgentToolArguments(resolve(name), call, 'payload') };
       });
       const content: AgentToolResult['content'] = [];
-      for (const { name, id, args } of checked) {
-        const result = await resolve(name).execute(id, args, signal);
+      for (const { name, id: childId, args } of checked) {
+        const tool = resolve(name);
+        const { session } = current();
+        const childContext = {
+          ...ctx, settings: session.settings, toolNames: session.getActiveToolNames(),
+          addAdditionalContext: ctx.toolCall?.addAdditionalContext,
+          parentToolCallId: id, programmatic: true, approvalUnavailable: 'worker approval cannot be forwarded',
+        };
+        const result = await tool.execute(childId, args, signal, undefined, childContext);
         content.push({ type: 'text', text: `${name}:` }, ...result.content);
         if (result.isError || result.details?.isError) return { content, isError: true, details: { isError: true } };
       }
