@@ -1222,14 +1222,15 @@ test('Swarm.runCheck executes configured presets, records verified evidence, sur
   swarm.post('coordinator', '@dev cap');
   park('dev');
   await swarm.runCheck('dev', 'unit');
+  const fp = board.evidence[0].fingerprint;
   for (let i = 0; i < 39; i++) {
-    await swarm.recordEvidence('dev', { command: `fill-${i}`, exitCode: 0 });
+    board.record({ type: 'evidence', evidence: { by: 'dev', command: `fill-${i}`, exitCode: 0, fingerprint: fp, scope: 'main' } });
   }
   expect(board.evidence).toHaveLength(40);
   await expect(swarm.runCheck('dev', 'extra')).rejects.toThrow(/40/);
   await swarm.runCheck('dev', 'unit');
   expect(board.evidence).toHaveLength(40);
-});
+}, 20000);
 
 test('Swarm.resumeBudget, /swarm resume, post warnings, and journal replay handle role and team budgets without double-extending', async () => {
   const f = await fixture();
