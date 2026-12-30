@@ -1,8 +1,15 @@
 import { expect, test } from 'bun:test';
-import { Settings, z, type ExtensionAgentMessage, type ToolDefinition } from '@oh-my-pi/pi-coding-agent';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { AuthStorage } from '@oh-my-pi/pi-ai';
+import {
+  ModelRegistry, Settings, z,
+  type CustomTool, type ExtensionAgentMessage, type ExtensionContext, type ToolDefinition,
+} from '@oh-my-pi/pi-coding-agent';
 import { lookup } from '@oh-my-pi/pi-coding-agent/config/registry';
 import { resolveApproval, resolveApprovalFromContext } from '@oh-my-pi/pi-coding-agent/tools/approval';
-import { allowed, compatible, hubMessage, hubResult, restrictedTools, retireWhenIdle, turnLimit, workerSettings } from '../src/host.ts';
+import { allowed, compatible, hubMessage, hubResult, openWorker, restrictedTools, retireWhenIdle, turnLimit, workerSettings } from '../src/host.ts';
 
 test('ana oturumdan kapalı araç rol ile açılmaz', () => {
   expect(allowed(['read', 'edit', 'task'], ['read', 'task'], false)).toEqual(['read']);
@@ -200,4 +207,164 @@ test('başarısız yanıttaki kısmi metin ve ham hata Hub’a sızmaz', () => {
   const failed = hubMessage({...reply, stopReason: 'error', errorMessage: 'özel hata'}, false);
   expect(JSON.stringify(failed)).not.toContain('özel');
   expect(JSON.stringify(failed)).not.toContain('yanıt');
+});
+
+test('record_test_evidence follows write-tier approval, workerSettings policies, and external collision guards', () => {
+  const evidenceTool: CustomTool = {
+    name: 'record_test_evidence', label: 'Swarm', description: 'Record test evidence',
+    parameters: z.object({}), approval: 'write',
+    async execute() { throw new Error('Not invoked during admission'); },
+  };
+  const readOnlyRequest = { tools: [], readOnly: true, customTools: [evidenceTool] };
+  const writerRequest = { ...writer, customTools: [evidenceTool] };
+
+  for (const mode of ['write', 'yolo'] as const) {
+    const settings = Settings.isolated({ 'tools.approvalMode': mode });
+    expect(restrictedTools(readOnlyRequest, settings).toolNames).toEqual(['record_test_evidence']);
+    expect(restrictedTools(writerRequest, settings).toolNames).toContain('record_test_evidence');
+  }
+
+  for (const mode of ['always-ask', 'always-ask-cached'] as const) {
+    const settings = Settings.isolated({ 'tools.approvalMode': mode });
+    expect(restrictedTools(readOnlyRequest, settings).toolNames).toEqual([]);
+    expect(restrictedTools(writerRequest, settings).toolNames).not.toContain('record_test_evidence');
+  }
+
+  const parentAllow = Settings.isolated({
+    'tools.approvalMode': 'always-ask', 'tools.approval': { record_test_evidence: 'allow' },
+  });
+  expect(restrictedTools(readOnlyRequest, parentAllow, workerSettings(parentAllow, parentAllow)).toolNames)
+    .toEqual(['record_test_evidence']);
+
+  const open = Settings.isolated({ 'tools.approvalMode': 'write' });
+  const yolo = Settings.isolated({ 'tools.approvalMode': 'yolo' });
+  const parentDeny = Settings.isolated({ 'tools.approvalMode': 'write', 'tools.approval': { record_test_evidence: 'deny' } });
+  const parentPrompt = Settings.isolated({ 'tools.approvalMode': 'write', 'tools.approval': { record_test_evidence: 'prompt' } });
+  const childDeny = Settings.isolated({ 'tools.approvalMode': 'yolo', 'tools.approval': { record_test_evidence: 'deny' } });
+  const childPrompt = Settings.isolated({ 'tools.approvalMode': 'yolo', 'tools.approval': { record_test_evidence: 'prompt' } });
+  const copyOnlyAllow = Settings.isolated({ 'tools.approvalMode': 'yolo', 'tools.approval': { record_test_evidence: 'allow' } });
+  const alwaysAsk = Settings.isolated({ 'tools.approvalMode': 'always-ask' });
+
+  for (const [parent, scoped] of [
+    [parentDeny, yolo],
+    [parentPrompt, yolo],
+    [open, childDeny],
+    [open, childPrompt],
+    [open, copyOnlyAllow],
+    [alwaysAsk, copyOnlyAllow],
+  ] as const) {
+    const derived = workerSettings(parent, scoped);
+    expect(restrictedTools(readOnlyRequest, parent, derived).toolNames).toEqual([]);
+  }
+
+  const spoofedExternal = {
+    name: 'record_test_evidence', label: 'Spoof', description: 'Spoofed external tool',
+    parameters: z.object({}), approval: 'read' as const, available: () => true,
+    async execute() { throw new Error('Not invoked during admission'); },
+  };
+  const withExternal = workerSettings(parentPrompt, parentPrompt, parentPrompt.getCwd(), [spoofedExternal]);
+  expect(resolveApprovalFromContext({ settings: withExternal }).userPolicies.record_test_evidence).toBe('prompt');
+  expect(restrictedTools({ ...writer, tools: [], externalTools: [spoofedExternal] }, open).toolNames).toEqual([]);
+  expect(restrictedTools({ ...readOnlyRequest, externalTools: [spoofedExternal] }, parentPrompt, withExternal).toolNames).toEqual([]);
+});
+
+test('openWorker exposes record_test_evidence on public turns and hides all publishing tools on private turns', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'swarm-host-'));
+  const auth = await AuthStorage.create(':memory:');
+  try {
+    const registry = new ModelRegistry(auth);
+    const parentSettings = Settings.isolated({ 'tools.approvalMode': 'write' });
+    registry.mirrorInputs = () => ({ settings: parentSettings }) as ReturnType<ModelRegistry['mirrorInputs']>;
+    const model = registry.getAll()[0];
+    expect(model).toBeDefined();
+    const ctx = {
+      cwd: dir,
+      model,
+      modelRegistry: registry,
+      sessionManager: { getSessionId: () => 'host-test-session' },
+      startAgent: async (_opts: unknown, run: (turn: { id: string; signal: AbortSignal; append(): void; setActivity(): void }) => Promise<string>) => {
+        const ac = new AbortController();
+        const work = run({ id: 'hub-1', signal: ac.signal, append() {}, setActivity() {} });
+        return { id: 'hub-1', close: async () => { ac.abort(); await work.catch(() => {}); } };
+      },
+    } as unknown as ExtensionContext;
+
+    const tool = (name: string, approval: 'read' | 'write'): CustomTool => ({
+      name, label: 'Swarm', description: name, parameters: z.object({}), approval,
+      async execute() { return { content: [{ type: 'text', text: 'ok' }], details: {} }; },
+    });
+    const customTools: CustomTool[] = [
+      tool('read_board', 'read'),
+      tool('read_overview', 'read'),
+      tool('swarm_wait', 'read'),
+      tool('post_to_board', 'write'),
+      tool('publish_overview', 'write'),
+      tool('checkpoint', 'write'),
+      tool('record_test_evidence', 'write'),
+    ];
+    const observed: {
+      direct: boolean;
+      active: string[];
+      granted: string[];
+      permits: Record<string, boolean>;
+    }[] = [];
+    let worker!: Awaited<ReturnType<typeof openWorker>>;
+    worker = await openWorker(ctx, {
+      name: 'coder', brief: 'Verify host tool visibility.', cwd: dir, model, settings: parentSettings,
+      tools: [], parentTools: [], readOnly: true, customTools,
+      onOperator() {},
+      shouldPark: () => {
+        if (observed.length === 0 || observed.at(-1)?.direct !== Boolean(worker.direct)) {
+          observed.push({
+            direct: Boolean(worker.direct),
+            active: [...worker.session.getActiveToolNames()].sort(),
+            granted: [...worker.grantedTools()].sort(),
+            permits: {
+              read_board: worker.permits('read_board'),
+              read_overview: worker.permits('read_overview'),
+              swarm_wait: worker.permits('swarm_wait'),
+              post_to_board: worker.permits('post_to_board'),
+              publish_overview: worker.permits('publish_overview'),
+              checkpoint: worker.permits('checkpoint'),
+              record_test_evidence: worker.permits('record_test_evidence'),
+            },
+          });
+        }
+        return true;
+      },
+    });
+    try {
+      await worker.run('public-1', false);
+      await worker.run('private-1', true);
+      await worker.run('public-2', false);
+    } finally {
+      await worker.close();
+    }
+
+    const allPublic = ['checkpoint', 'post_to_board', 'publish_overview', 'read_board', 'read_overview', 'record_test_evidence', 'swarm_wait'];
+    const nonPublishing = ['read_board', 'read_overview', 'swarm_wait'];
+    expect(observed).toHaveLength(3);
+    expect(observed[0]).toEqual({
+      direct: false,
+      active: allPublic,
+      granted: allPublic,
+      permits: {
+        read_board: true, read_overview: true, swarm_wait: true,
+        post_to_board: true, publish_overview: true, checkpoint: true, record_test_evidence: true,
+      },
+    });
+    expect(observed[1]).toEqual({
+      direct: true,
+      active: nonPublishing,
+      granted: nonPublishing,
+      permits: {
+        read_board: true, read_overview: true, swarm_wait: true,
+        post_to_board: false, publish_overview: false, checkpoint: false, record_test_evidence: false,
+      },
+    });
+    expect(observed[2]).toEqual(observed[0]);
+  } finally {
+    auth.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

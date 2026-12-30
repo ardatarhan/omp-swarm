@@ -71,8 +71,8 @@ export interface Worker {
 const reads = ['read', 'grep', 'find'];
 const mutations = ['edit', 'write', 'bash'];
 const builtin = [...reads, ...mutations];
-const board = ['read_board', 'post_to_board', 'swarm_wait', 'checkpoint', 'read_overview', 'publish_overview', 'codemode'];
-const publishes = ['post_to_board', 'publish_overview', 'checkpoint'];
+const board = ['read_board', 'post_to_board', 'swarm_wait', 'checkpoint', 'read_overview', 'publish_overview', 'codemode', 'record_test_evidence'];
+const publishes = ['post_to_board', 'publish_overview', 'checkpoint', 'record_test_evidence'];
 
 export function allowed(requested: readonly string[], parent: readonly string[], readOnly: boolean) {
   const safe = readOnly ? reads : builtin;
@@ -101,6 +101,7 @@ export function workerSettings(parent: Settings, scoped: Settings, cwd = parent.
   // The adapter always goes back through the live parent gate. A headless child cannot
   // answer its prompts, but it must not override an additional restriction in a copy.
   for (const { name, approval } of external) {
+    if (builtin.includes(name) || board.includes(name)) continue;
     const from = resolveApproval({ name, approval }, {}, source.approvalMode, source.userPolicies);
     const to = resolveApproval({ name, approval }, {}, target.approvalMode, target.userPolicies);
     policies[name] = from.policy === 'deny' || to.policy === 'deny' ||
