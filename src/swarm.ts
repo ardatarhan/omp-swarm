@@ -589,7 +589,7 @@ export class Swarm {
       const brief = observerBrief(this.board.language, 'monitor');
       this.board.update(this.makeMember('monitor', brief, batch.monitor));
     }
-      for (const m of workers) {
+    for (const m of workers) {
       m.interrupted = false;
       this.board.update(m);
       if (history?.length) this.board.record({ type: 'history', name: m.name, messages: history });

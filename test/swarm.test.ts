@@ -645,6 +645,9 @@ test('copy evidence is valid only while the main tree matches the copy fingerpri
   expect(branch.some(e => e.data.type === 'evidence')).toBe(true);
   expect(JSON.stringify(restored.board.evidence)).not.toContain(copyDir);
 
+  // Malformed evidence entries (e.g. evidence: null) are ignored cleanly on restore instead of throwing.
+  branch.push({ type: 'custom', customType: 'omp-swarm.v1', data: { type: 'evidence', evidence: null } as unknown as BoardEvent });
+  expect(restore(swarm.pi, swarm.ctx).evidence).toEqual(board.evidence);
 });
 
 test('recordEvidence discards the result if a new goal starts, member retires or swarm stops during hashing', async () => {
@@ -669,7 +672,7 @@ test('recordEvidence discards the result if a new goal starts, member retires or
   expect(board.evidence).toEqual([]);
 });
 
-test('recordEvidence rejects outside-workspace absolute paths and secret-looking values without echoing them, and rewrites repo paths relatively', async () => {
+test('recordEvidence rejects absolute paths and secret-looking values without echoing them, while accepting relative paths and https URLs', async () => {
   const { swarm, board, cwd } = await evidenceFixture();
   const outside = '/private/var/tmp/forbidden-workspace/x.txt';
   for (const bad of [
@@ -688,7 +691,7 @@ test('recordEvidence rejects outside-workspace absolute paths and secret-looking
     expect(board.evidence).toEqual([]);
   }
 
-  // The relative form of the same path stays accepted, and both stay distinct records.
+  // The relative form of the same path stays accepted.
   await swarm.recordEvidence('dev', { command: 'bun test src/a.ts', exitCode: 0 });
   expect(board.evidence).toHaveLength(1);
   expect(board.evidence[0].command).toBe('bun test src/a.ts');

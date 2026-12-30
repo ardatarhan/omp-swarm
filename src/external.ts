@@ -16,7 +16,7 @@ type ExternalContext = ExtensionContext & {
 
 const reserved = [
   'swarm', 'swarm_wait', 'read_board', 'post_to_board', 'read_overview', 'publish_overview', 'checkpoint',
-  'task', 'wait', 'eval', 'batch', 'codemode', 'script',
+  'record_test_evidence', 'task', 'wait', 'eval', 'batch', 'codemode', 'script',
 ];
 
 type Worker = { name: string; tools?: string[] };

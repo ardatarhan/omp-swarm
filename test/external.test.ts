@@ -8,7 +8,7 @@ import { __saveDirsForTests, setAgentDir } from '@oh-my-pi/pi-utils/dirs';
 import { externalTools } from '../src/external.ts';
 
 const lookup = 'mcp__books_lookup';
-const grants = ['publish', lookup, 'swarm', 'task', 'read', 'host_rpc', 'alias', 'offline'];
+const grants = ['publish', lookup, 'swarm', 'record_test_evidence', 'task', 'read', 'host_rpc', 'alias', 'offline'];
 const profile = { extraTools: grants };
 const member = { name: 'api-rest' };
 
@@ -62,6 +62,7 @@ test('admit only canonical enabled external tools, preserving order and role cei
   const tools = (tools?: string[], readOnly = false) =>
     externalTools(f.pi, f.ctx, { ...member, tools }, readOnly, [...grants, lookup]).map(tool => tool.name);
   expect(tools()).toEqual(['publish', lookup]);
+  expect(tools(['record_test_evidence'])).toEqual([]);
   expect(tools(['read', lookup])).toEqual([lookup]);
   expect(tools([])).toEqual([]);
   expect(tools(undefined, true)).toEqual([lookup]);

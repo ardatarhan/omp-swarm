@@ -158,7 +158,7 @@ export function workerTools(
     }).strict(), args => args.checkpoint && checkpointAnchor(args.checkpoint, language?.())),
     wait,
     tool('record_test_evidence',
-      'Record a test or verification command you already ran yourself and its exit code. Swarm never runs the command: the exit code is your declaration, stored with the workspace fingerprint. Use repo-relative paths; do not pass absolute paths outside the repo, secrets or tokens. Requires a non-private turn.',
+      'Record a test or verification command you already ran yourself and its exit code. Swarm never runs the command: the exit code is your declaration, stored with the workspace fingerprint. Use repo-relative paths; do not pass absolute paths, secrets or tokens. Requires a non-private turn.',
       z.object({
         command: z.string().max(300).regex(/\S/, 'command'),
         exitCode: z.number().int(),
