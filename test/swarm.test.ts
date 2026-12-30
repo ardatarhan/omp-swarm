@@ -1230,3 +1230,114 @@ test('Swarm.runCheck executes configured presets, records verified evidence, sur
   await swarm.runCheck('dev', 'unit');
   expect(board.evidence).toHaveLength(40);
 });
+
+test('Swarm.resumeBudget, /swarm resume, post warnings, and journal replay handle role and team budgets without double-extending', async () => {
+  const f = await fixture();
+  const { swarm, board, branch, cwd, warnings } = f;
+  writeFileSync(join(cwd, '.omp', 'swarm.json'), JSON.stringify({
+    maxTokens: 2000,
+    maxTurns: 4,
+    models: {
+      dev: { maxTokens: 1000, maxTurns: 2 },
+    },
+  }));
+  await f.add('dev-1');
+  await f.add('dev-2');
+  await f.add('err');
+  f.park('dev-1');
+  f.park('dev-2');
+  f.park('err');
+
+  const d1 = board.members.get('dev-1')!;
+  const d2 = board.members.get('dev-2')!;
+  const err = board.members.get('err')!;
+  expect(d1.maxTokens).toBe(1000);
+  expect(d1.maxTurns).toBe(2);
+
+  // Simulate both workers hitting the team token cap (1200 + 1000 = 2200 >= 2000) and d1 also hitting role caps.
+  d1.tokens = { 'fixture/one': 1200 };
+  d1.turns = 2;
+  d1.state = 'paused';
+  d1.budget = { scope: 'team', metric: 'tokens', used: 2200, limit: 2000 };
+  board.update(d1);
+
+  d2.tokens = { 'fixture/one': 1000 };
+  d2.turns = 1;
+  d2.state = 'paused';
+  d2.budget = { scope: 'team', metric: 'tokens', used: 2200, limit: 2000 };
+  board.update(d2);
+
+  // Non-budget error-paused worker must NOT be resumed by /swarm resume.
+  err.state = 'paused';
+  err.error = 'provider error';
+  board.update(err);
+
+  // Mentioning a budget-paused worker warns with /swarm resume instead of model switch.
+  const warnBefore = warnings.length;
+  swarm.post('coordinator', '@dev-1 durum?');
+  expect(warnings.slice(warnBefore).at(-1)).toContain('/swarm resume dev-1');
+
+  // Restore preserves state === 'paused' and member.budget without setting interrupted = true.
+  const replayed = restore(swarm.pi, swarm.ctx);
+  expect(replayed.members.get('dev-1')?.state).toBe('paused');
+  expect(replayed.members.get('dev-1')?.budget).toEqual({ scope: 'team', metric: 'tokens', used: 2200, limit: 2000 });
+  expect(replayed.members.get('dev-1')?.interrupted).toBe(false);
+
+  // /swarm resume requires confirmation, lists budget info, ignores err, and extends team cap ONCE across the batch.
+  const resumedPool: { name: string; text: string }[] = [];
+  const resumeSpy = spyOn(swarm['pool'], 'resumeBudget').mockImplementation((member: Member, text: string) => {
+    resumedPool.push({ name: member.name, text });
+  });
+  try {
+    let confirmMsg = '';
+    const denyCtx = {
+      ...swarm.ctx,
+      ui: {
+        notify: () => {},
+        confirm: async (_title: string, msg: string) => { confirmMsg = msg; return false; },
+      },
+    } as unknown as ExtensionContext;
+    await resumeCommand(denyCtx, swarm, undefined, 'en');
+    expect(confirmMsg).toContain('@dev-1');
+    expect(confirmMsg).toContain('@dev-2');
+    expect(confirmMsg).not.toContain('@err');
+    expect(confirmMsg).toMatch(/extra budget/i);
+    expect(resumedPool).toHaveLength(0);
+
+    const okCtx = {
+      ...swarm.ctx,
+      ui: { notify: () => {}, confirm: async () => true },
+    } as unknown as ExtensionContext;
+    await resumeCommand(okCtx, swarm, undefined, 'en');
+    expect(resumedPool.map(r => r.name)).toEqual(['dev-1', 'dev-2']);
+    expect(board.members.get('dev-1')?.state).toBe('waiting');
+    expect(board.members.get('dev-2')?.state).toBe('waiting');
+    expect(d1.budget).toBeUndefined();
+    expect(d2.budget).toBeUndefined();
+    expect(err.state).toBe('paused');
+    // Role caps extended for d1 (1200+1000=2200, 2+2=4); d2 tokens extended (1000+1000=2000), turns untouched (1 < 2).
+    expect(d1.maxTokens).toBe(2200);
+    expect(d1.maxTurns).toBe(4);
+    expect(d2.maxTokens).toBe(2000);
+    expect(d2.maxTurns).toBe(2);
+    // Team extension recorded ONCE: (2200 - 2000) + 2000 = 2200 (not doubled to 4400!).
+    expect(board.teamBudgetExtension).toEqual({ tokens: 2200 });
+    expect(branch.filter(e => e.data.type === 'budget')).toHaveLength(1);
+  } finally {
+    resumeSpy.mockRestore();
+  }
+
+  // Journal replay validates budget events (accepting valid, rejecting 0/negative/over-cap/empty) and resets on dispatch: pending.
+  branch.push(
+    { type: 'custom', customType: 'omp-swarm.v1', data: { type: 'budget' } as unknown as BoardEvent },
+    { type: 'custom', customType: 'omp-swarm.v1', data: { type: 'budget', tokens: 0 } as unknown as BoardEvent },
+    { type: 'custom', customType: 'omp-swarm.v1', data: { type: 'budget', tokens: 100_000_001 } as unknown as BoardEvent },
+    { type: 'custom', customType: 'omp-swarm.v1', data: { type: 'budget', turns: 1001 } as unknown as BoardEvent },
+    { type: 'custom', customType: 'omp-swarm.v1', data: { type: 'budget', turns: 5 } },
+  );
+  expect(restore(swarm.pi, swarm.ctx).teamBudgetExtension).toEqual({ tokens: 2200, turns: 5 });
+
+  // New goal resets teamBudgetExtension via dispatch: pending.
+  await swarm.start('Next goal');
+  expect(board.teamBudgetExtension).toBeUndefined();
+});

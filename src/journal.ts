@@ -13,7 +13,12 @@ function replayable(event: BoardEvent, nextPost: number): boolean {
     case "member": {
       const member = event.member;
       if (typeof member?.name !== "string") return false;
-      const { cursor, delivered } = member;
+      const { cursor, delivered, budget } = member;
+      if (budget !== undefined && (budget === null || typeof budget !== "object" ||
+          (budget.scope !== "role" && budget.scope !== "team") ||
+          (budget.metric !== "tokens" && budget.metric !== "turns") ||
+          !Number.isFinite(budget.used) || budget.used < 0 ||
+          !Number.isFinite(budget.limit) || budget.limit <= 0)) return false;
       return Number.isSafeInteger(cursor) && cursor >= 0 && cursor < nextPost &&
         (delivered === undefined || (Array.isArray(delivered) &&
           delivered.every(id => Number.isSafeInteger(id) && id > cursor && id < nextPost)));
@@ -34,6 +39,14 @@ function replayable(event: BoardEvent, nextPost: number): boolean {
         typeof record.by === "string" && (record.scope === "main" || record.scope === "copy") &&
         (record.source === undefined || record.source === "verified" || record.source === "reported") &&
         (record.check === undefined || (typeof record.check === "string" && record.check.length > 0)));
+    }
+    case "budget": {
+      const hasTokens = event.tokens !== undefined;
+      const hasTurns = event.turns !== undefined;
+      if (!hasTokens && !hasTurns) return false;
+      if (hasTokens && (!Number.isSafeInteger(event.tokens) || event.tokens! < 1 || event.tokens! > 100_000_000)) return false;
+      if (hasTurns && (!Number.isSafeInteger(event.turns) || event.turns! < 1 || event.turns! > 1000)) return false;
+      return true;
     }
     case "plan":
       return !!event.plan?.goal && !!event.plan.tasks && Array.isArray(event.plan.threads);
@@ -98,7 +111,7 @@ export function restore(pi: ExtensionAPI, ctx: ExtensionContext): Board {
       if (wasWorking) member.state = "waiting";
       // Derived purely from the journal on every restore; never persisted by restore itself.
       member.interrupted = (wasWorking || member.interrupted === true) && !board.done && !board.completed &&
-        member.name !== "coordinator" && !observer(member.name);
+        member.state !== "paused" && member.name !== "coordinator" && !observer(member.name);
       member.activity = "";
       // Limit cooldowns live in the in-memory Limits instance, which does not survive restore.
       member.limit = undefined;

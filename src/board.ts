@@ -5,6 +5,12 @@ import { resolveLanguage, type LanguageMode } from "./language.ts";
 
 export const stages = ["working", "review", "waiting", "blocked", "failed", "done"] as const;
 export type Stage = (typeof stages)[number];
+export type BudgetHit = {
+  scope: "role" | "team";
+  metric: "tokens" | "turns";
+  used: number;
+  limit: number;
+};
 export type Member = {
   name: string;
   group?: string;
@@ -35,6 +41,14 @@ export type Member = {
   activity: string;
   /** Non-direct reported token totals per model; absent until any usage is reported. */
   tokens?: Record<string, number>;
+  /** Effective per-worker non-direct token cap (bumped on role budget resume). */
+  maxTokens?: number;
+  /** Effective per-worker non-direct turn cap (bumped on role budget resume). */
+  maxTurns?: number;
+  /** Cumulative non-direct public turns started by this worker. */
+  turns?: number;
+  /** Present while paused by a role or team budget brake; cleared on budget resume. */
+  budget?: BudgetHit;
   /** Derived on session restore when the worker's last journaled state was working. */
   interrupted?: boolean;
   /** Public model cooldown snapshot; busy/quota cooldowns expire at `until`. */
@@ -67,10 +81,42 @@ export type BoardEvent =
   | { type: "title"; title: string }
   | { type: "dispatch"; state: "pending" | "warned"; goal?: string }
   | { type: "evidence"; evidence?: EvidenceRecord }
+  | { type: "budget"; tokens?: number; turns?: number }
   | { type: "complete" | "resume" | "finish" };
 
 export function observer(name: string) {
   return name === "monitor" || name === "narrator";
+}
+
+export function memberTokens(m: Pick<Member, "tokens">): number {
+  if (!m.tokens) return 0;
+  let total = 0;
+  for (const value of Object.values(m.tokens)) {
+    if (Number.isFinite(value) && value > 0) total += value;
+  }
+  return total;
+}
+
+export function memberTurns(m: Pick<Member, "turns">): number {
+  return Number.isFinite(m.turns) && (m.turns ?? 0) > 0 ? m.turns! : 0;
+}
+
+export function teamTokens(board: Pick<Board, "members">): number {
+  let total = 0;
+  for (const m of board.members.values()) {
+    if (m.name === "coordinator" || observer(m.name)) continue;
+    total += memberTokens(m);
+  }
+  return total;
+}
+
+export function teamTurns(board: Pick<Board, "members">): number {
+  let total = 0;
+  for (const m of board.members.values()) {
+    if (m.name === "coordinator" || observer(m.name)) continue;
+    total += memberTurns(m);
+  }
+  return total;
 }
 
 // Keep block boundaries so adjacent items cannot turn into a single address.
@@ -111,6 +157,7 @@ export class Board {
   get language() { return resolveLanguage(this.languageMode, this.goal); }
   taskAfter = 0;
   evidence: EvidenceRecord[] = [];
+  teamBudgetExtension?: { tokens?: number; turns?: number };
   /** Posts each member has read from the board since its last delivery. */
   shown = new Map<string, Set<number>>();
   done = false;
@@ -149,6 +196,7 @@ export class Board {
         this.members.clear();
         this.posts = [];
         this.evidence = [];
+        this.teamBudgetExtension = undefined;
         this.shown.clear();
         this.history.clear();
         this.compactions.clear();
@@ -157,13 +205,17 @@ export class Board {
         this.title = event.title;
         break;
       case "member":
-        this.members.set(event.member.name, { ...event.member });
+        this.members.set(event.member.name, {
+          ...event.member,
+          ...(event.member.budget ? { budget: { ...event.member.budget } } : {}),
+        });
         break;
       case "dispatch":
         this.dispatch = event.state;
         if (event.state === "pending") {
           this.taskAfter = this.posts.length;
           this.plan = this.narration = undefined;
+          this.teamBudgetExtension = undefined;
           if (event.goal) {
             this.goal = event.goal;
             this.title = event.goal.replace(/\s+/g, " ").slice(0, 52);
@@ -192,6 +244,15 @@ export class Board {
         if (!event.evidence) this.evidence = [];
         else this.evidence = [...this.evidence.filter(item => item.command !== event.evidence!.command), event.evidence];
         break;
+      case "budget": {
+        const tokens = (this.teamBudgetExtension?.tokens ?? 0) + (event.tokens ?? 0);
+        const turns = (this.teamBudgetExtension?.turns ?? 0) + (event.turns ?? 0);
+        this.teamBudgetExtension = {
+          ...(tokens > 0 ? { tokens } : {}),
+          ...(turns > 0 ? { turns } : {}),
+        };
+        break;
+      }
       case "complete":
         this.completed = true;
         break;
@@ -237,7 +298,10 @@ export class Board {
   update(member: Member) {
     // Keep the live handle stable while persisting a snapshot for branch replay.
     this.members.set(member.name, member);
-    this.commit({ type: "member", member: { ...member } });
+    this.commit({
+      type: "member",
+      member: { ...member, ...(member.budget ? { budget: { ...member.budget } } : {}) },
+    });
   }
 
   get roster() {

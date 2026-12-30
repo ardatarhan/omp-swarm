@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { __saveDirsForTests, setAgentDir } from '@oh-my-pi/pi-utils/dirs';
+import { __saveDirsForTests, getAgentDir, setAgentDir } from '@oh-my-pi/pi-utils/dirs';
 import * as zod from '@oh-my-pi/omptype/zod';
 import type { AgentContext, AgentMessage } from '@oh-my-pi/pi-agent-core';
 import type { AssistantMessage } from '@oh-my-pi/pi-ai';
@@ -1386,4 +1386,185 @@ test('real SDK Agent turn with seeded history pairs an unresolved trailing toolC
   const transformed = transformMessages(captured as never, model);
   const toolResults = transformed.filter(m => (m as { role: string; toolCallId?: string }).toolCallId === 'call1');
   expect(toolResults).toHaveLength(1);
+});
+
+test('role maxTurns pauses pre-turn without incrementing turns, skips claims, keeps private/observer exempt, and resumes via resumeBudget', async () => {
+  const seen: string[] = [];
+  const t = team(async r => {
+    seen.push(`${r.name}:${r.direct ? 'direct' : 'public'}:${r.text ?? ''}`);
+    if (!r.direct) r.emit(reply('ok'));
+  });
+  const m = t.add('worker', { maxTurns: 1 });
+  const obs = t.add('monitor', { readOnly: true, maxTurns: 1 });
+  try {
+    // Private turns never increment turns and never trigger budget checks.
+    t.pool.send(m, { kind: 'private', text: 'priv-1' });
+    t.pool.send(m, { kind: 'private', text: 'priv-2' });
+    await t.pool.idle('worker');
+    expect(m.turns).toBeUndefined();
+    expect(m.budget).toBeUndefined();
+    expect(m.state).toBe('waiting');
+
+    // First public turn succeeds and increments turns to 1.
+    t.send(m, 'pub-1');
+    await t.pool.idle('worker');
+    expect(m.turns).toBe(1);
+    expect(m.state).toBe('waiting');
+
+    // Second public turn hits pre-turn budget without incrementing turns.
+    t.send(m, 'pub-2');
+    await t.pool.idle('worker');
+    expect(m.turns).toBe(1);
+    expect(m.state).toBe('paused');
+    expect(m.budget).toEqual({ scope: 'role', metric: 'turns', used: 1, limit: 1 });
+    expect(t.board.posts.at(-1)?.body).toContain('/swarm resume worker');
+
+    // Observer is exempt from turn budgets.
+    t.send(obs, 'obs-1');
+    t.send(obs, 'obs-2');
+    await t.pool.idle('monitor');
+    expect(obs.state).toBe('waiting');
+    expect(obs.budget).toBeUndefined();
+
+    // Extending cap and calling pool.resumeBudget drains the suspended unsubmitted pub-2 turn.
+    m.maxTurns = 2;
+    m.budget = undefined;
+    m.state = 'waiting';
+    t.pool.resumeBudget(m, 'fallback-wake');
+    await t.pool.idle('worker');
+    expect(m.turns).toBe(2);
+    expect(m.state).toBe('waiting');
+    expect(seen.some(s => s.includes('pub-2'))).toBe(true);
+    expect(seen.some(s => s.includes('fallback-wake'))).toBe(false);
+  } finally {
+    await t.pool.close();
+  }
+});
+
+test('mid-turn token brake parks immediately, skips fallback/overflow, excludes direct usage, and team caps count killed workers', async () => {
+  const usage = (total: number): AssistantMessage['usage'] => ({
+    input: total, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: total,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  });
+  let modelCalls = 0;
+  const t = team(async r => {
+    modelCalls++;
+    const opts = t.options.get(r.name)!;
+    if (r.direct) {
+      opts.onUsage?.(usage(5000), true);
+      return;
+    }
+    opts.onUsage?.(usage(1200), false);
+    // Mid-turn brake must park so host stops before a second LLM step.
+    expect(opts.shouldPark?.()).toBe(true);
+    r.emit({ ...reply('step-1'), stopReason: 'error', errorMessage: '429 quota exceeded' });
+  });
+  const m = t.add('tok', { maxTokens: 1000, models: ['p/one', 'p/two'] });
+  try {
+    // Direct usage of 5000 tokens must not count or pause.
+    t.pool.send(m, { kind: 'private', text: 'priv-usage' });
+    await t.pool.idle('tok');
+    expect(m.tokens).toBeUndefined();
+    expect(m.budget).toBeUndefined();
+    expect(m.state).toBe('waiting');
+
+    // Public turn hits 1200 >= 1000 mid-turn: parks, skips model fallback, pauses with budget hit.
+    t.send(m, 'pub-usage');
+    await t.pool.idle('tok');
+    expect(modelCalls).toBe(2); // 1 private + 1 public, no retry/fallback call
+    expect(m.model).toBe('p/one');
+    expect(m.state).toBe('paused');
+    expect(m.budget).toEqual({ scope: 'role', metric: 'tokens', used: 1200, limit: 1000 });
+    expect(t.board.posts.at(-1)?.body).toContain('/swarm resume tok');
+
+    // Team-wide token cap includes killed workers' spent tokens.
+    writeFileSync(join(getAgentDir(), 'swarm.json'), JSON.stringify({ maxTokens: 1500, models: { default: { codemode: true } } }));
+    m.state = 'killed';
+    t.board.update(m);
+    const second = t.add('tok2', {});
+    second.tokens = { 'p/one': 400 };
+    t.board.update(second);
+    t.send(second, 'team-check');
+    await t.pool.idle('tok2');
+    expect(second.state).toBe('paused');
+    expect(second.budget).toEqual({ scope: 'team', metric: 'tokens', used: 1600, limit: 1500 });
+    expect(second.turns).toBeUndefined();
+  } finally {
+    await t.pool.close();
+  }
+});
+
+test('queued writer re-checks team turn budget after waiting on a claim and pauses without starting or incrementing turns', async () => {
+  writeFileSync(join(getAgentDir(), 'swarm.json'), JSON.stringify({ maxTurns: 3, models: { default: { codemode: true } } }));
+  const hold = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  let secondEntered = false;
+  const t = team(async r => {
+    if (r.name === 'a') {
+      entered.resolve();
+      await hold.promise;
+    } else {
+      secondEntered = true;
+    }
+    r.emit(reply('ok'));
+  });
+  const a = t.add('a', { paths: ['src/a.ts'] });
+  const b = t.add('b', { paths: ['src/a.ts'] });
+  try {
+    t.send(a, 'hold-claim');
+    await entered.promise;
+    // a has 1 turn (< 3), so b passes the pre-claim check and blocks waiting on src/a.ts.
+    t.send(b, 'wait-claim');
+    await untilClaim(() => b.activity.includes('a'));
+    // While b waits on the claim, another worker consumes the remaining team turns.
+    const c = t.add('c', { readOnly: true });
+    c.turns = 2;
+    t.board.update(c);
+    hold.resolve();
+    await Promise.all([t.pool.idle('a'), t.pool.idle('b')]);
+    expect(secondEntered).toBe(false);
+    expect(b.turns).toBeUndefined();
+    expect(b.state).toBe('paused');
+    expect(b.budget).toEqual({ scope: 'team', metric: 'turns', used: 3, limit: 3 });
+  } finally {
+    await t.pool.close();
+  }
+});
+
+test('invalid swarm.json saved mid-turn does not throw in reportUsage, still counts tokens, and still enforces role caps', async () => {
+  const usage = (total: number): AssistantMessage['usage'] => ({
+    input: total, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: total,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  });
+  let refreshes = 0;
+  let threw = false;
+  let parkedAfterCap = false;
+  const t = team(async r => {
+    const opts = t.options.get(r.name)!;
+    // Corrupt swarm.json mid-turn before usage is reported.
+    writeFileSync(join(getAgentDir(), 'swarm.json'), '{invalid-json');
+    try {
+      opts.onUsage?.(usage(400), false);
+      expect(opts.shouldPark?.()).toBe(false);
+      opts.onUsage?.(usage(700), false);
+      parkedAfterCap = opts.shouldPark?.() === true;
+    } catch {
+      threw = true;
+    }
+    r.emit(reply('done'));
+  });
+  t.board.subscribe(() => { refreshes++; });
+  const m = t.add('halfedit', { maxTokens: 1000 });
+  try {
+    t.send(m, 'mid-turn-invalid-config');
+    await t.pool.idle('halfedit');
+    expect(threw).toBe(false);
+    expect(refreshes).toBeGreaterThan(0);
+    expect(m.tokens).toEqual({ 'p/one': 1100 });
+    expect(parkedAfterCap).toBe(true);
+    expect(m.state).toBe('paused');
+    expect(m.budget).toEqual({ scope: 'role', metric: 'tokens', used: 1100, limit: 1000 });
+  } finally {
+    await t.pool.close();
+  }
 });

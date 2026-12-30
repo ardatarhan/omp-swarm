@@ -277,3 +277,79 @@ test("checks schema validates names, argv and caps, merges only trusted project 
   expect(output).toContain('test · ["bun","test","--bail"]');
   expect(output).toContain('typecheck · ["bun","run","check"]');
 });
+
+test("maxTokens and maxTurns validate bounds, inherit within a file, strictly narrow across layers, exempt observers, and show in config UI", async () => {
+  for (const bad of [
+    { maxTokens: 999 },
+    { maxTokens: 100_000_001 },
+    { maxTokens: 1500.5 },
+    { maxTurns: 0 },
+    { maxTurns: 1001 },
+    { maxTurns: 2.5 },
+    { models: { dev: { maxTokens: 500 } } },
+    { models: { dev: { maxTurns: 0 } } },
+  ]) {
+    expect(() => mergeConfig(bad)).toThrow(/swarm\.json/);
+  }
+
+  // Within one file: inherit from default / shorter prefix and override on specific roles.
+  // Across layers: strictly narrow via Math.min (project can tighten or add, never loosen).
+  const merged = mergeConfig(
+    {
+      maxTokens: 50_000,
+      maxTurns: 20,
+      models: {
+        default: { maxTokens: 10_000, maxTurns: 5 },
+        api: { maxTokens: 20_000 },
+        "api-fast": { maxTurns: 3 },
+        monitor: { maxTokens: 1000, maxTurns: 1 },
+      },
+    },
+    {
+      maxTokens: 80_000,
+      maxTurns: 12,
+      models: {
+        default: { maxTokens: 15_000, maxTurns: 4 },
+        api: { maxTokens: 8_000, maxTurns: 10 },
+        docs: { maxTokens: 5_000 },
+      },
+    },
+  );
+  expect(merged.maxTokens).toBe(50_000);
+  expect(merged.maxTurns).toBe(12);
+  // Profile api inherits maxTurns: 5; project api asks for 10 -> narrowed to min(5, 10) = 5.
+  expect(roleConfig(merged.models, "api")).toMatchObject({ maxTokens: 8_000, maxTurns: 5 });
+  expect(roleConfig(merged.models, "api-fast-1")).toMatchObject({ maxTokens: 8_000, maxTurns: 3 });
+  expect(roleConfig(merged.models, "docs")).toMatchObject({ maxTokens: 5_000, maxTurns: 4 });
+
+  // Workers inherit caps into MemberSettings; observers remain exempt.
+  expect(configured(merged.models, "api-1", access)).toMatchObject({ maxTokens: 8_000, maxTurns: 5 });
+  expect(configured(merged.models, "monitor", access).maxTokens).toBeUndefined();
+  expect(configured(merged.models, "monitor", access).maxTurns).toBeUndefined();
+  expect(configured(merged.models, "narrator", access).maxTokens).toBeUndefined();
+  expect(configured(merged.models, "narrator", access).maxTurns).toBeUndefined();
+
+  // Untrusted project cannot tighten or add root/role caps.
+  const restore = __saveDirsForTests();
+  const root = mkdtempSync(join(tmpdir(), "omp-swarm-budget-"));
+  try {
+    setAgentDir(root);
+    const cwd = join(root, "project");
+    mkdirSync(join(cwd, ".omp"), { recursive: true });
+    writeFileSync(join(root, "swarm.json"), JSON.stringify({ maxTokens: 40_000 }));
+    writeFileSync(join(cwd, ".omp", "swarm.json"), JSON.stringify({ maxTokens: 2_000, maxTurns: 2 }));
+    const untrusted = loadConfig({ cwd, isProjectTrusted: () => false });
+    expect(untrusted.maxTokens).toBe(40_000);
+    expect(untrusted.maxTurns).toBeUndefined();
+    expect(loadConfig({ cwd, isProjectTrusted: () => true })).toMatchObject({ maxTokens: 2_000, maxTurns: 2 });
+  } finally {
+    restore();
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  let output = "";
+  const ctx = { mode: "print", ui: { notify(text: string) { output = text; } } } as unknown as ExtensionContext;
+  await showConfig(ctx, { config: merged, language: "en", path: "profile", projectPath: "project" }, "en");
+  expect(output).toContain("maxTokens: 50000");
+  expect(output).toContain("maxTurns: 12");
+});

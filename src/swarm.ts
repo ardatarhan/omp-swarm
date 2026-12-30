@@ -3,10 +3,10 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
-import { formatPost, observer, type Board, type BoardEvent, type Member, type Narration, type Post, type Stage } from './board.ts';
+import { formatPost, memberTokens, memberTurns, observer, teamTokens, teamTurns, type Board, type BoardEvent, type Member, type Narration, type Post, type Stage } from './board.ts';
 import { computeWorkspaceFingerprint, EvidenceError, runCheck as executeCheck, type EvidenceRecord } from './evidence.ts';
 import { canonical } from './claims.ts';
-import { admit, configured, describeLimits, describeRoles, loadConfig, missing, type MemberSettings } from './config.ts';
+import { admit, configured, describeLimits, describeRoles, loadConfig, missing, roleConfig, type MemberSettings } from './config.ts';
 import { externalTools } from './external.ts';
 import { requireSwarmHost, restrictedTools, workerSettings } from './host.ts';
 import { restore } from './journal.ts';
@@ -321,6 +321,57 @@ export class Swarm {
     return true;
   }
 
+  /** Extends breached budget caps for a budget-paused worker and resumes it; safe against double-extending team caps. */
+  resumeBudget(m: Member, text: string): boolean {
+    if (!this.active || !m.budget || m.state !== 'paused' ||
+        this.board.members.get(m.name) !== m || this.pool.busy(m.name)) return false;
+    const config = loadConfig(this.ctx);
+    const role = roleConfig(config.models, m.name);
+    const usedTokens = memberTokens(m);
+    const usedTurns = memberTurns(m);
+    if (m.maxTokens !== undefined && usedTokens >= m.maxTokens) {
+      const base = role.maxTokens ?? (m.budget.metric === 'tokens' ? m.budget.limit : m.maxTokens);
+      m.maxTokens = Math.max(m.maxTokens, usedTokens) + base;
+    }
+    if (m.maxTurns !== undefined && usedTurns >= m.maxTurns) {
+      const base = role.maxTurns ?? (m.budget.metric === 'turns' ? m.budget.limit : m.maxTurns);
+      m.maxTurns = Math.max(m.maxTurns, usedTurns) + base;
+    }
+    let teamTokensDelta: number | undefined;
+    if (config.maxTokens !== undefined) {
+      const teamCap = config.maxTokens + (this.board.teamBudgetExtension?.tokens ?? 0);
+      const totalTokens = teamTokens(this.board);
+      if (totalTokens >= teamCap) {
+        const base = config.maxTokens;
+        teamTokensDelta = Math.min(100_000_000, Math.max(0, totalTokens - teamCap) + base);
+      }
+    }
+    let teamTurnsDelta: number | undefined;
+    if (config.maxTurns !== undefined) {
+      const teamCap = config.maxTurns + (this.board.teamBudgetExtension?.turns ?? 0);
+      const totalTurns = teamTurns(this.board);
+      if (totalTurns >= teamCap) {
+        const base = config.maxTurns;
+        teamTurnsDelta = Math.min(1000, Math.max(0, totalTurns - teamCap) + base);
+      }
+    }
+    if (teamTokensDelta !== undefined || teamTurnsDelta !== undefined) {
+      this.board.record({
+        type: 'budget',
+        ...(teamTokensDelta !== undefined ? { tokens: teamTokensDelta } : {}),
+        ...(teamTurnsDelta !== undefined ? { turns: teamTurnsDelta } : {}),
+      });
+    }
+    m.budget = undefined;
+    m.error = undefined;
+    m.interrupted = false;
+    m.state = 'waiting';
+    this.board.update(m);
+    this.hubWork(m.name);
+    this.pool.resumeBudget(m, text);
+    return true;
+  }
+
   post(author: string, message: string, stage?: Stage, hubDelivery = true): Post {
     this.assertActive();
     // A model switch closes the old mailbox before opening the replacement.
@@ -343,8 +394,11 @@ export class Swarm {
       } else if (!observer(name)) {
         const m = this.member(name);
         if (m.state === 'paused') {
-          this.warn(t(this.board.language, `@${name} duraklatıldı. Devam etmek için çalışan bir model seçin.`,
-            `@${name} is paused. Select a working model before resuming.`));
+          this.warn(m.budget
+            ? t(this.board.language, `@${name} bütçe sınırında duraklatıldı. Devam etmek için: /swarm resume ${name}`,
+                `@${name} is paused at its budget limit. Continue with: /swarm resume ${name}`)
+            : t(this.board.language, `@${name} duraklatıldı. Devam etmek için çalışan bir model seçin.`,
+                `@${name} is paused. Select a working model before resuming.`));
           continue;
         }
         this.hubWork(name);

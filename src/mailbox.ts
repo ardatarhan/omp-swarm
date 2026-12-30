@@ -65,6 +65,18 @@ export class Mailbox {
     if (unsubmitted) this.queue.unshift(unsubmitted);
   }
 
+  /** Resume a suspended mailbox. Returns true if queued work began draining. */
+  resume(): boolean {
+    if (this.closed) return false;
+    this.suspended = false;
+    if (!this.batch && this.queue.length) {
+      this.batch = Promise.withResolvers<Failure | undefined>();
+      void this.drain();
+      return true;
+    }
+    return false;
+  }
+
   /** Move only unsubmitted mail to a replacement after this mailbox is idle. */
   takePending(): Mail[] {
     if (this.busy) throw new Error('Cannot transfer a running mailbox');

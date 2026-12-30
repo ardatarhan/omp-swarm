@@ -287,3 +287,32 @@ test('close cuts off pending and future turns but joins the running turn and asi
   await box.close();
   expect(events).toEqual(['public', 'finished', 'settled', 'closed']);
 });
+
+test('resume drains suspended queued mail and returns false when empty or closed', async () => {
+  const ran: string[] = [];
+  let failFirst = true;
+  const box = new Mailbox(async mail => {
+    ran.push(mail.kind === 'public' ? `public:${mail.post.id}` : `${mail.kind}:${mail.text}`);
+    if (failFirst) {
+      failFirst = false;
+      throw new Error('budget');
+    }
+  }, undefined, {
+    onError(_err, mail) { box.suspend(mail); },
+  });
+  box.push(assignment);
+  box.push({ kind: 'public', post: post(2) });
+  await box.idle();
+  expect(ran).toEqual(['public:1']);
+
+  expect(box.resume()).toBe(true);
+  await box.idle();
+  expect(ran).toEqual(['public:1', 'public:1', 'public:2']);
+
+  // Empty queue returns false.
+  expect(box.resume()).toBe(false);
+
+  // Closed mailbox returns false.
+  await box.close();
+  expect(box.resume()).toBe(false);
+});

@@ -12,10 +12,15 @@ export function configError(ctx: ExtensionContext, error: unknown) {
 export async function showConfig(ctx: ExtensionContext, settings: ReturnType<typeof loadSettings>, lang: Language) {
   const { path, projectPath, config, language } = settings;
   const title = t(lang, 'Swarm ayarları', 'Swarm configuration');
+  const rootCaps = [
+    ...(config.maxTokens !== undefined ? [`maxTokens: ${config.maxTokens}`] : []),
+    ...(config.maxTurns !== undefined ? [`maxTurns: ${config.maxTurns}`] : []),
+  ];
   const content = [
     `${t(lang, 'Profil', 'Profile')}  ${flat(path)}`,
     ...(projectPath ? [`${t(lang, 'Proje', 'Project')}  ${flat(projectPath)}`] : []),
     '', `language: ${language}     maxWorkers: ${config.maxWorkers}`,
+    ...(rootCaps.length ? [rootCaps.join('     ')] : []),
     `extraTools: ${JSON.stringify(config.extraTools)}`,
     '', t(lang, 'Etkin roller', 'Effective roles'),
   ];

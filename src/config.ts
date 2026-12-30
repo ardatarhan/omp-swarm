@@ -10,6 +10,8 @@ const checkArg = z.string().min(1).max(200).refine(s => !/[\u0000-\u001f\u007f]/
 const checksSchema = z.record(z.string().regex(checkName), z.array(checkArg).min(1).max(32))
   .refine(c => Object.keys(c).length <= 16, "at most 16 checks");
 const cap = z.number().int().min(1).max(12);
+const tokenCap = z.number().int().min(1000).max(100_000_000);
+const turnCap = z.number().int().min(1).max(1000);
 const modelId = z.string().regex(/^[^/\s]+\/\S+$/);
 const names = z.array(z.string().regex(/\S/));
 const roleSchema = z.object({
@@ -20,10 +22,14 @@ const roleSchema = z.object({
   skills: names.optional(),
   codemode: z.boolean().optional(),
   max: cap.optional(),
+  maxTokens: tokenCap.optional(),
+  maxTurns: turnCap.optional(),
 }).strict();
 const configSchema = z.object({
   language: z.enum(languageModes).optional(),
   maxWorkers: cap.optional(),
+  maxTokens: tokenCap.optional(),
+  maxTurns: turnCap.optional(),
   extraTools: z.array(z.string().regex(/^[\w.-]+$/)).optional(),
   models: z.record(z.string().regex(workerName), roleSchema).optional(),
   compaction: z.object({ model: z.union([modelId, z.array(modelId)]).optional() }).strict().optional(),
@@ -53,6 +59,8 @@ export type SwarmConfig = {
   /** Even an empty intersection overrides OMP's automatic model selection. */
   compactionConfigured?: true;
   maxWorkers: number;
+  maxTokens?: number;
+  maxTurns?: number;
   checks: Record<string, string[]>;
   /** Project-only roles must still count toward their original profile pool. */
   profileLimits?: RoleModels;
@@ -122,6 +130,10 @@ export function roleConfig(models: RoleModels, name: string): RoleConfig {
   return base ? override(base, models[key]) : models[key];
 }
 
+function minCap(a?: number, b?: number): number | undefined {
+  return a !== undefined && b !== undefined ? Math.min(a, b) : a ?? b;
+}
+
 function restrict(profile: RoleConfig, project: RoleConfig): RoleConfig {
   const role = override(profile, project);
   if (profile.model !== undefined && project.model !== undefined) {
@@ -133,6 +145,12 @@ function restrict(profile: RoleConfig, project: RoleConfig): RoleConfig {
     if (profile[key] !== undefined) role[key] = narrow(profile[key], project[key]);
   }
   if (profile.codemode === false) role.codemode = false;
+  const maxTokens = minCap(profile.maxTokens, project.maxTokens);
+  if (maxTokens !== undefined) role.maxTokens = maxTokens;
+  else delete role.maxTokens;
+  const maxTurns = minCap(profile.maxTurns, project.maxTurns);
+  if (maxTurns !== undefined) role.maxTurns = maxTurns;
+  else delete role.maxTurns;
   return role;
 }
 
@@ -157,11 +175,15 @@ function merge(profile: SwarmFile, project: SwarmFile): SwarmConfig {
   if (Object.keys(checks).length > 16) {
     throw new Error("Invalid swarm.json: checks at most 16 checks across profile and project");
   }
+  const maxTokens = minCap(profile.maxTokens, project.maxTokens);
+  const maxTurns = minCap(profile.maxTurns, project.maxTurns);
   const config: SwarmConfig = {
     models,
     extraTools: narrow([...new Set(profile.extraTools)], project.extraTools),
     compactionModels: ceiling ? narrow(ceiling, requested) : requested ?? [],
     maxWorkers: Math.min(profile.maxWorkers ?? 12, project.maxWorkers ?? 12),
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+    ...(maxTurns !== undefined ? { maxTurns } : {}),
     checks,
   };
   if (ceiling !== undefined || requested !== undefined) config.compactionConfigured = true;
@@ -298,6 +320,8 @@ export type MemberSettings = {
   tools?: string[];
   skills?: string[];
   codemode?: boolean;
+  maxTokens?: number;
+  maxTurns?: number;
 };
 
 /** Pass the host's filtered tool names to report requested tools it cannot expose. */
@@ -340,6 +364,8 @@ export function configured(roles: RoleModels, name: string, access: AdmissionAcc
   if (role.tools) settings.tools = role.tools;
   if (role.skills) settings.skills = role.skills;
   if (role.codemode) settings.codemode = true;
+  if (role.maxTokens !== undefined) settings.maxTokens = role.maxTokens;
+  if (role.maxTurns !== undefined) settings.maxTurns = role.maxTurns;
   return settings;
 }
 
