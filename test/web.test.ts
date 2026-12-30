@@ -357,3 +357,37 @@ test('web member snapshot shows generic interrupted flag without checkpoint or p
   const data2 = await next();
   expect(data2.members.find((m: { name: string }) => m.name === 'qa').interrupted).toBe(false);
 });
+
+test('web member snapshot projects sanitized turns, caps, and budget brake without leaking arbitrary fields', async () => {
+  const { board, url, update } = await setup();
+  const qa = board.members.get('qa')!;
+  board.update({
+    ...qa,
+    state: 'paused',
+    tokens: { 'p/one': 5000 },
+    turns: 3,
+    maxTokens: 5000,
+    maxTurns: 5,
+    budget: { scope: 'role', metric: 'tokens', used: 5000, limit: 5000, extraSecret: 'secret-marker' } as unknown as NonNullable<typeof qa.budget>,
+  });
+  update();
+  const next = await subscribe(url);
+  const data = await next();
+  const qaView = data.members.find((m: { name: string }) => m.name === 'qa');
+  const devView = data.members.find((m: { name: string }) => m.name === 'dev');
+  expect(qaView.turns).toBe(3);
+  expect(qaView.maxTokens).toBe(5000);
+  expect(qaView.maxTurns).toBe(5);
+  expect(qaView.budget).toEqual({ scope: 'role', metric: 'tokens', used: 5000, limit: 5000 });
+  expect(devView.turns).toBeUndefined();
+  expect(devView.maxTokens).toBeUndefined();
+  expect(devView.maxTurns).toBeUndefined();
+  expect(devView.budget).toBeUndefined();
+  expect(JSON.stringify(data)).not.toContain('secret-marker');
+
+  // Clearing budget removes it from live updates.
+  board.update({ ...board.members.get('qa')!, state: 'waiting', budget: undefined });
+  update();
+  const cleared = await next();
+  expect(cleared.members.find((m: { name: string }) => m.name === 'qa').budget).toBeUndefined();
+});

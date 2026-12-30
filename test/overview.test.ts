@@ -7,7 +7,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Board, type Member } from '../src/board.ts';
 import { checkStall, createMonitor, createNarrator, publishOverview } from '../src/observers.ts';
-import { buildOverview, nextStaleAt, overviewDir, overviewWorkers, readFrame, setPlan, writeOverview } from '../src/overview.ts';
+import {
+  budgetProgressText, budgetStatusText, buildOverview, nextStaleAt, overviewDir, overviewWorkers, readFrame, setPlan, writeOverview,
+} from '../src/overview.ts';
 
 const roots: string[] = [];
 function temp() {
@@ -486,4 +488,38 @@ test('overview marks interrupted restored workers distinctly in both languages a
   expect(buildOverview(board).view.now.dev).toBe('interrupted');
   board.update({ ...base, interrupted: false });
   expect(buildOverview(board).view.now.dev).not.toBe('interrupted');
+});
+
+test('budget helpers and overview attention surface role and team budget brakes in TR and EN', () => {
+  expect(budgetStatusText(undefined, 'en')).toBe('');
+  expect(budgetStatusText({ scope: 'role', metric: 'tokens', used: 50000, limit: 50000 }, 'tr'))
+    .toBe('bütçe duraklatması (rol token 50000/50000)');
+  expect(budgetStatusText({ scope: 'role', metric: 'tokens', used: 50000, limit: 50000 }, 'en'))
+    .toBe('budget paused (role tokens 50000/50000)');
+  expect(budgetStatusText({ scope: 'team', metric: 'turns', used: 12, limit: 10 }, 'tr'))
+    .toBe('bütçe duraklatması (ekip tur 12/10)');
+  expect(budgetStatusText({ scope: 'team', metric: 'turns', used: 12, limit: 10 }, 'en'))
+    .toBe('budget paused (team turns 12/10)');
+
+  expect(budgetProgressText({ tokens: undefined, maxTokens: undefined, turns: undefined, maxTurns: undefined }, 'en')).toBe('');
+  expect(budgetProgressText({ tokens: { a: 1200, b: 300 }, maxTokens: 5000, turns: 2, maxTurns: 5 }, 'en'))
+    .toBe('budget: tokens 1500/5000 · turns 2/5');
+  expect(budgetProgressText({ tokens: { a: 1200 }, maxTokens: 5000, turns: undefined, maxTurns: undefined }, 'tr'))
+    .toBe('bütçe: token 1200/5000');
+
+  const board = team('dev');
+  board.languageMode = 'tr';
+  board.update({
+    ...member('dev'),
+    state: 'paused',
+    budget: { scope: 'role', metric: 'tokens', used: 50000, limit: 50000 },
+  });
+  const trView = buildOverview(board).view;
+  expect(trView.workstreams[0].note).toBe('bütçe duraklatması (rol token 50000/50000)');
+  expect(trView.attention[0]).toMatchObject({ kind: 'failure', why: 'bütçe duraklatması (rol token 50000/50000)' });
+
+  board.languageMode = 'en';
+  const enView = buildOverview(board).view;
+  expect(enView.workstreams[0].note).toBe('budget paused (role tokens 50000/50000)');
+  expect(enView.attention[0]).toMatchObject({ kind: 'failure', why: 'budget paused (role tokens 50000/50000)' });
 });

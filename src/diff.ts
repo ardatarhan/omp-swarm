@@ -95,7 +95,7 @@ async function worktreeBlob(root: string, path: string): Promise<string | undefi
   }
   if (stat.isSymbolicLink()) return `symlink:${await readlink(join(root, path))}`;
   if (!stat.isFile()) return undefined;
-  const res = await gitRaw(root, ['hash-object', '--', path]);
+  const res = await gitRaw(root, ['hash-object', '--no-filters', '--', path]);
   if (!res.ok) return undefined;
   const oid = res.stdout.toString('utf8').trim();
   return oid ? `file:${oid}` : undefined;

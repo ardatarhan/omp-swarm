@@ -4,7 +4,7 @@ import {
   renameSync, rmSync, writeFileSync,
 } from "node:fs";
 import { extname, isAbsolute, join, relative, sep } from "node:path";
-import { observer, type Board, type Member, type Post, type SwarmPlan } from "./board.ts";
+import { memberTokens, memberTurns, observer, type Board, type BudgetHit, type Member, type Post, type SwarmPlan } from "./board.ts";
 import { observerBrief } from "./language.ts";
 
 type Ref = { member?: string; seq?: number };
@@ -139,6 +139,30 @@ export function limitStatusText(limit: Member['limit'], lang: 'tr' | 'en', now =
   return `${label} (${limit.model})${seconds !== undefined ? ` · ${seconds}${lang === 'tr' ? ' sn' : 's'}` : ''}`;
 }
 
+export function budgetStatusText(budget: BudgetHit | undefined, lang: 'tr' | 'en') {
+  if (!budget) return '';
+  const scope = budget.scope === 'team' ? (lang === 'tr' ? 'ekip' : 'team') : (lang === 'tr' ? 'rol' : 'role');
+  const metric = budget.metric === 'turns' ? (lang === 'tr' ? 'tur' : 'turns') : (lang === 'tr' ? 'token' : 'tokens');
+  return lang === 'tr'
+    ? `bütçe duraklatması (${scope} ${metric} ${budget.used}/${budget.limit})`
+    : `budget paused (${scope} ${metric} ${budget.used}/${budget.limit})`;
+}
+
+export function budgetProgressText(
+  member: Pick<Member, 'tokens' | 'maxTokens' | 'turns' | 'maxTurns' | 'budget'>,
+  lang: 'tr' | 'en',
+) {
+  const parts: string[] = [];
+  if (member.maxTokens !== undefined) {
+    parts.push(`${lang === 'tr' ? 'token' : 'tokens'} ${memberTokens(member)}/${member.maxTokens}`);
+  }
+  if (member.maxTurns !== undefined) {
+    parts.push(`${lang === 'tr' ? 'tur' : 'turns'} ${memberTurns(member)}/${member.maxTurns}`);
+  }
+  if (!parts.length) return '';
+  return `${lang === 'tr' ? 'bütçe' : 'budget'}: ${parts.join(' · ')}`;
+}
+
 function assignedText(progress?: Progress) {
   return progress?.assignment?.body.replace(/^@[\w-]+\s+/, "");
 }
@@ -265,7 +289,8 @@ function workstream(m: Member, title: string, staleBefore: number, turkish: bool
   const source = evidence ?? assignment;
   if (source) refs.push({ seq: source.id });
   if (report && report !== source) refs.push({ seq: report.id });
-  const note = m.state === "paused" ? (turkish ? "Duraklatıldı" : "Paused")
+  const note = m.state === "paused"
+    ? (m.budget ? budgetStatusText(m.budget, turkish ? "tr" : "en") : (turkish ? "Duraklatıldı" : "Paused"))
     : excerpt(evidence?.body ?? "", 140) || (turkish ? tr[state] : state);
   return {
     id: `ws-${digest(m.name)}`, owners: [m.name], state, stale, title, note, refs,

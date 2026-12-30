@@ -5,7 +5,7 @@ import { stripControl } from '@oh-my-pi/pi-tui/text/sanitize';
 import { truncate, wrap } from '@oh-my-pi/pi-tui/text/width';
 import type { Board, BoardEvent, Member } from './board.ts';
 import { t, type Language } from './language.ts';
-import { currentAssignment, interruptedText, limitStatusText, reportedTokensText } from './overview.ts';
+import { budgetProgressText, budgetStatusText, currentAssignment, interruptedText, limitStatusText, reportedTokensText } from './overview.ts';
 import { lastCheckpoint } from './resume.ts';
 
 // Sanitize before applying our own styles, including when text came from Git.
@@ -184,6 +184,11 @@ export class AgentDetail {
     }
     if (member) {
       paragraph(clean(reportedTokensText(member.tokens, lang)));
+      const budgetProgress = budgetProgressText(member, lang);
+      if (budgetProgress) paragraph(clean(budgetProgress));
+      if (member.budget) {
+        paragraph(paint('gold', clean(`${budgetStatusText(member.budget, lang)} · /swarm resume @${flat(member.name)}`)));
+      }
       const limitText = limitStatusText(member.limit, lang);
       if (limitText) paragraph(clean(limitText));
     }

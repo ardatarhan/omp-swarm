@@ -58,15 +58,21 @@ function snapshot(source: Source, frameUrl: (path: string, seq: number) => strin
   const frames = view.reel.frames.map(({ path, caption, seq }) => ({
     url: frameUrl(path, seq), caption: publicText(caption), seq,
   }));
-  const members = board.roster.map(({ name, state, group, tokens, limit, interrupted: interruptedMember }) => {
+  const members = board.roster.map(({ name, state, group, tokens, turns, maxTokens, maxTurns, budget, limit, interrupted: interruptedMember }) => {
     const current = view.workstreams.find(w => w.owners.includes(name))?.state;
     const stage = current === 'active' ? 'working' : !current || current === 'queued' ? 'waiting' : current;
     const remaining = limit?.until !== undefined ? limit.until - Date.now() : undefined;
     return {
       name: publicText(name), state, stage, group: group && publicText(group), observer: observer(name),
       interrupted: !board.done && !board.completed && !observer(name) && name !== 'coordinator' && interruptedMember === true,
-      // Never expose raw member.activity or limit fields from private turns; only sanitized token totals and cooldowns.
+      // Never expose raw member.activity or limit fields from private turns; only sanitized token totals, caps and cooldowns.
       tokens: tokens && Object.keys(tokens).length ? Object.fromEntries(Object.entries(tokens).map(([k, v]) => [publicText(k), v])) : undefined,
+      turns: typeof turns === 'number' && Number.isFinite(turns) && turns > 0 ? turns : undefined,
+      maxTokens: typeof maxTokens === 'number' && Number.isFinite(maxTokens) && maxTokens > 0 ? maxTokens : undefined,
+      maxTurns: typeof maxTurns === 'number' && Number.isFinite(maxTurns) && maxTurns > 0 ? maxTurns : undefined,
+      budget: budget
+        ? { scope: budget.scope, metric: budget.metric, used: budget.used, limit: budget.limit }
+        : undefined,
       limit: limit && (remaining === undefined || remaining > 0)
         ? { kind: limit.kind, model: publicText(limit.model), remainingSeconds: remaining !== undefined ? Math.ceil(remaining / 1000) : undefined }
         : undefined,

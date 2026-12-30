@@ -6,7 +6,10 @@ import { beeFrameMs, beeName, beeSprite, graphicsSupported } from './bees.ts';
 import { observer, type Board, type Member, type Post } from './board.ts';
 import { openDiff, previewCopyConflicts } from './diff.ts';
 import { t, type Language } from './language.ts';
-import { buildOverview, interruptedText, limitStatusText, reportedTokensText, type OverviewView } from './overview.ts';
+import {
+  budgetProgressText, budgetStatusText, buildOverview, interruptedText, limitStatusText, reportedTokensText,
+  type OverviewView,
+} from './overview.ts';
 import type { Swarm } from './swarm.ts';
 
 export function layout(width: number, height: number): 'focus' | 'columns' {
@@ -332,9 +335,12 @@ export class BoardView {
       const note = last ? `${last.stage === 'blocked' ? t(lang, 'engel · ', 'blocked · ') : t(lang, 'son mesaj ', 'last post ')}#${last.id}` : '';
       const tokens = reportedTokensText(member.tokens, lang);
       const limitText = limitStatusText(member.limit, lang);
+      const budgetStatus = budgetStatusText(member.budget, lang);
+      const budgetProgress = budgetProgressText(member, lang);
       const cut = member.interrupted && !this.board.done && !this.board.completed ? interruptedText(lang) : '';
       if (!cards) {
-        rows.push(`${label}  ${status(state, lang)}${cut ? ` · ${cut}` : ''}  ${paint('dim', `${model} · ${tokens}${limitText ? ` · ${limitText}` : ''}${note ? ` · ${note}` : ''}`)}`);
+        const meta = `${model} · ${tokens}${budgetProgress ? ` · ${budgetProgress}` : ''}${limitText ? ` · ${limitText}` : ''}${note ? ` · ${note}` : ''}`;
+        rows.push(`${label}  ${status(state, lang)}${cut ? ` · ${cut}` : ''}${budgetStatus ? ` · ${paint('gold', budgetStatus)}` : ''}  ${paint('dim', meta)}`);
         continue;
       }
       const busy = !this.board.completed && state === 'working';
@@ -348,7 +354,9 @@ export class BoardView {
         ? `${(sum / 1_000_000).toFixed(1).replace(/\.0$/, '').replace('.', lang === 'tr' ? ',' : '.')}M`
         : sum >= 1000 ? `${(sum / 1000).toFixed(1).replace(/\.0$/, '').replace('.', lang === 'tr' ? ',' : '.')}k` : String(sum);
       const statusRow = '  ' + (short ? `token ${short} · ` : '') + status(state, lang) + (cut ? ` · ${cut}` : '');
-      const text = [label, statusRow, paint('dim', `  ${compactModel}`), paint(last?.stage === 'blocked' ? 'gold' : 'dim', `  ${limitText || note}`)];
+      const footerNote = budgetStatus || limitText || budgetProgress || note;
+      const footerTone = budgetStatus || last?.stage === 'blocked' ? 'gold' : 'dim';
+      const text = [label, statusRow, paint('dim', `  ${compactModel}`), paint(footerTone, `  ${footerNote}`)];
       for (let row = 0; row < band; row++) {
         const at = band * Math.floor(i / cols) + row;
         rows[at] = (rows[at] ?? '') + (sprite?.[row] ?? ' '.repeat(12)) + truncate(text[row], cell - 12, '…', true);

@@ -605,3 +605,47 @@ test('BoardView pressing d opens copy diff with conflict preview for isolated co
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('board rows, cards, and agent detail display budget progress, gold budget brake and /swarm resume hint in TR and EN', () => {
+  const { board, screen } = fixture(false);
+  const ui = board.members.get('ui')!;
+  board.update({
+    ...ui,
+    state: 'paused',
+    tokens: { 'mock/demo': 5000 },
+    maxTokens: 5000,
+    turns: 3,
+    maxTurns: 4,
+    budget: { scope: 'role', metric: 'tokens', used: 5000, limit: 5000 },
+  });
+
+  const trCompact = screen(160, 52);
+  expect(trCompact).toContain('bütçe duraklatması (rol token 5000/5000)');
+  expect(trCompact).toContain('bütçe: token 5000/5000 · tur 3/4');
+
+  const trDetail = plain(new AgentDetail(board, 'ui', undefined).render(140, 40).join('\n'));
+  expect(trDetail).toContain('bütçe: token 5000/5000 · tur 3/4');
+  expect(trDetail).toContain('bütçe duraklatması (rol token 5000/5000) · /swarm resume @ui');
+
+  board.languageMode = 'en';
+  const enCompact = screen(160, 52);
+  expect(enCompact).toContain('budget paused (role tokens 5000/5000)');
+  expect(enCompact).toContain('budget: tokens 5000/5000 · turns 3/4');
+
+  const enDetail = plain(new AgentDetail(board, 'ui', undefined).render(140, 40).join('\n'));
+  expect(enDetail).toContain('budget: tokens 5000/5000 · turns 3/4');
+  expect(enDetail).toContain('budget paused (role tokens 5000/5000) · /swarm resume @ui');
+
+  // Card mode surfaces budget brake in gold on row 4.
+  const cards = fixture(true);
+  cards.board.languageMode = 'en';
+  cards.board.update({
+    ...cards.board.members.get('ui')!,
+    state: 'paused',
+    tokens: { 'mock/demo': 5000 },
+    maxTokens: 5000,
+    budget: { scope: 'team', metric: 'turns', used: 8, limit: 8 },
+  });
+  const cardScreen = cards.screen(140, 52);
+  expect(cardScreen).toContain('budget paused (team turns');
+});

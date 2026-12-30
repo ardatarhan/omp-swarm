@@ -129,7 +129,7 @@ function renderTeam(members) {
   filter.replaceChildren(new Option(t('Tüm üyeler', 'All members'), ''), ...members.map(m => new Option(`@${m.name}`, m.name)));
   if (colors.has(previous)) filter.value = previous;
   $('count-team').textContent = members.length;
-  $('team').replaceChildren(...members.map(({ name, state, stage, group, observer, tokens, limit, interrupted }) => {
+  $('team').replaceChildren(...members.map(({ name, state, stage, group, observer, tokens, turns, maxTokens, maxTurns, budget, limit, interrupted }) => {
     const row = memberButton(name, 'item');
     const text = el('span', 'text');
     const task = current.view.workstreams.find(w => w.owners.includes(name));
@@ -142,6 +142,20 @@ function renderTeam(members) {
       ? Object.entries(tokens).sort(([a], [b]) => a.localeCompare(b)).map(([model, n]) => `${model} ${n}`).join(', ')
       : t('bilinmiyor', 'unknown');
     text.append(el('span', 'seq', ` · ${t('Bildirilen token', 'Reported tokens')}: ${usage}`));
+    const capParts = [];
+    if (maxTokens !== undefined) {
+      const totalTokens = tokens ? Object.values(tokens).reduce((sum, n) => sum + (Number.isFinite(n) && n > 0 ? n : 0), 0) : 0;
+      capParts.push(`${t('token', 'tokens')} ${totalTokens}/${maxTokens}`);
+    }
+    if (maxTurns !== undefined) {
+      capParts.push(`${t('tur', 'turns')} ${turns ?? 0}/${maxTurns}`);
+    }
+    if (capParts.length) text.append(el('span', 'seq', ` · ${t('Bütçe', 'Budget')}: ${capParts.join(' · ')}`));
+    if (budget) {
+      const scope = budget.scope === 'team' ? t('ekip', 'team') : t('rol', 'role');
+      const metric = budget.metric === 'turns' ? t('tur', 'turns') : t('token', 'tokens');
+      text.append(el('span', 'stage blocked', ` · ${t('Bütçe duraklatması', 'Budget paused')} (${scope} ${metric} ${budget.used}/${budget.limit})`));
+    }
     if (limit) {
       const label = limit.kind === 'quota' ? t('Kota doldu', 'Quota exhausted') : t('Geçici bekleme', 'Temporary wait');
       const left = limit.remainingSeconds !== undefined ? ` · ${limit.remainingSeconds}${t(' sn', 's')}` : '';
