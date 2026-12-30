@@ -4,7 +4,7 @@ import { truncate, visibleWidth, wrap } from '@oh-my-pi/pi-tui/text/width';
 import { AgentDetail, clamp, clean, flat, keyPress, movement, paint, status } from './agent-detail.ts';
 import { beeFrameMs, beeName, beeSprite, graphicsSupported } from './bees.ts';
 import { observer, type Board, type Member, type Post } from './board.ts';
-import { openDiff } from './diff.ts';
+import { openDiff, previewCopyConflicts } from './diff.ts';
 import { t, type Language } from './language.ts';
 import { buildOverview, interruptedText, limitStatusText, reportedTokensText, type OverviewView } from './overview.ts';
 import type { Swarm } from './swarm.ts';
@@ -227,7 +227,16 @@ export class BoardView {
     this.invalidateOverview();
     this.animate(false);
     try {
-      await openDiff(ctx, this.board.language);
+      const { post } = this.selection();
+      const targetName = this.pane === 'agents' ? this.member : post?.author;
+      const member = targetName ? this.board.members.get(targetName) : undefined;
+      if (member?.integrator && member.cwd && member.cwd !== ctx.cwd) {
+        const preview = await previewCopyConflicts(ctx.cwd, member.cwd, this.board.language);
+        if (this.disposed) return;
+        await openDiff(ctx, this.board.language, { label: `@${member.name}`, cwd: member.cwd, mainCwd: ctx.cwd, preview });
+      } else {
+        await openDiff(ctx, this.board.language);
+      }
     } finally {
       this.diff = false;
       this.invalidateOverview();

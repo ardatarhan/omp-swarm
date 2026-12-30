@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stripVTControlCharacters as plain } from 'node:util';
 import { visibleWidth } from '@oh-my-pi/pi-tui/text/width';
-import { DiffView, fileDiff, listChanges, openDiff, parsePatch } from '../src/diff.ts';
+import { DiffView, fileDiff, listChanges, listCopyChanges, openDiff, parsePatch, previewCopyConflicts } from '../src/diff.ts';
 
 const dirs: string[] = [];
 afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
@@ -211,4 +211,204 @@ test('diff navigation pages between files and back without emitting user control
   expect(closed).toBe(false);
   view.handleInput('\x1b');
   expect(closed).toBe(true);
+});
+
+async function worktreeFixture() {
+  const main = await repo();
+  await main.write('base.txt', 'base\n');
+  await main.write('shared.txt', 'line 1\n');
+  await main.write('main-commit.txt', 'v1\n');
+  await main.write('copy-commit.txt', 'v1\n');
+  main.git('add', '.');
+  main.git('commit', '-qm', 'init');
+  const copyCwd = join(await temp(), 'copy-wt');
+  main.git('worktree', 'add', '-q', '-b', 'worker-copy', copyCwd, 'HEAD');
+  const copyGit = (...args: string[]) => execFileSync('git', [
+    '-c', 'user.name=test', '-c', 'user.email=test@example.org', '-c', 'commit.gpgSign=false',
+    '-c', 'core.hooksPath=disabled-hooks', ...args,
+  ], { cwd: copyCwd, encoding: 'utf8' });
+  const copyWrite = (file: string, body: string) => writeFile(join(copyCwd, file), body);
+  return { main, copyCwd, copyGit, copyWrite };
+}
+
+test('previewCopyConflicts and listCopyChanges detect clean copies, committed-only patches, and leave indexes byte-identical', async () => {
+  const { main, copyCwd, copyGit, copyWrite } = await worktreeFixture();
+  await main.write('main-only.txt', 'main commit\n');
+  main.git('add', 'main-only.txt');
+  main.git('commit', '-qm', 'main commit');
+  await main.write('main-dirty.txt', 'main dirty\n');
+
+  await copyWrite('copy-committed.txt', 'from copy commit\n');
+  copyGit('add', 'copy-committed.txt');
+  copyGit('commit', '-qm', 'copy commit');
+  await copyWrite('copy-dirty.txt', 'from copy dirty\n');
+
+  const mainIndex = join(main.cwd, '.git', 'index');
+  const copyIndex = copyGit('rev-parse', '--path-format=absolute', '--git-path', 'index').trim();
+  const mainBefore = await readFile(mainIndex);
+  const copyBefore = await readFile(copyIndex);
+
+  const preview = await previewCopyConflicts(main.cwd, copyCwd, 'en');
+  expect(preview).toEqual({ status: 'clean', conflicts: [], committedCount: 1, dirtyCount: 1 });
+  expect(await readFile(mainIndex)).toEqual(mainBefore);
+  expect(await readFile(copyIndex)).toEqual(copyBefore);
+
+  const changes = await listCopyChanges(copyCwd, main.cwd, 'en');
+  expect(changes.committedBase).toMatch(/^[0-9a-f]{40,64}$/);
+  expect(changes.files.map(f => f.path).sort()).toEqual(['copy-committed.txt', 'copy-dirty.txt']);
+
+  // Committed-only file still emits a Committed patch even though working tree is clean for it.
+  const committedOnly = changes.files.find(f => f.path === 'copy-committed.txt')!;
+  const committedSections = await fileDiff(changes.root, committedOnly, 'en', changes.committedBase);
+  expect(committedSections.map(s => s.label)).toEqual(['Committed']);
+  expect(committedSections[0].patch).toContain('+from copy commit');
+
+  // When a committed file is also modified in the working tree, listCopyChanges deduplicates it
+  // and fileDiff emits both Committed and Unstaged sections.
+  await copyWrite('copy-committed.txt', 'from copy commit\nplus unstaged\n');
+  const both = await listCopyChanges(copyCwd, main.cwd, 'en');
+  expect(both.files.filter(f => f.path === 'copy-committed.txt')).toHaveLength(1);
+  const bothSections = await fileDiff(both.root, both.files.find(f => f.path === 'copy-committed.txt')!, 'en', both.committedBase);
+  expect(bothSections.map(s => s.label)).toEqual(['Committed', 'Unstaged']);
+  expect(bothSections[0].patch).toContain('+from copy commit');
+  expect(bothSections[1].patch).toContain('+plus unstaged');
+});
+
+test('previewCopyConflicts detects all four conflict sources (dirty overlap, merge-tree, committed-vs-dirty) read-only', async () => {
+  const { main, copyCwd, copyGit, copyWrite } = await worktreeFixture();
+  // (b) Commit-vs-commit conflict on shared.txt + (d) main commits main-commit.txt while copy dirties it.
+  await main.write('shared.txt', 'main version\n');
+  await main.write('main-commit.txt', 'main committed change\n');
+  main.git('add', 'shared.txt', 'main-commit.txt');
+  main.git('commit', '-qm', 'main edits');
+
+  // (b) Copy commits conflicting shared.txt + (c) copy commits copy-commit.txt while main dirties it.
+  await copyWrite('shared.txt', 'copy version\n');
+  await copyWrite('copy-commit.txt', 'copy committed change\n');
+  copyGit('add', 'shared.txt', 'copy-commit.txt');
+  copyGit('commit', '-qm', 'copy edits');
+
+  // (a) Both dirty base.txt; (c) main dirties copy-commit.txt; (d) copy dirties main-commit.txt.
+  await main.write('base.txt', 'main dirty base\n');
+  await main.write('copy-commit.txt', 'main dirty on copy-committed file\n');
+  await copyWrite('base.txt', 'copy dirty base\n');
+  await copyWrite('main-commit.txt', 'copy dirty on main-committed file\n');
+
+  const mainIndex = join(main.cwd, '.git', 'index');
+  const copyIndex = copyGit('rev-parse', '--path-format=absolute', '--git-path', 'index').trim();
+  const mainBefore = await readFile(mainIndex);
+  const copyBefore = await readFile(copyIndex);
+
+  const preview = await previewCopyConflicts(main.cwd, copyCwd, 'en');
+  expect(preview.status).toBe('conflict');
+  expect(preview.committedCount).toBe(1);
+  expect(preview.dirtyCount).toBe(2);
+  expect(preview.conflicts).toEqual(['base.txt', 'copy-commit.txt', 'main-commit.txt', 'shared.txt']);
+  expect(await readFile(mainIndex)).toEqual(mainBefore);
+  expect(await readFile(copyIndex)).toEqual(copyBefore);
+});
+
+test('previewCopyConflicts treats identical seeded dirty bytes, mutual deletions, and identical committed blobs as clean', async () => {
+  const { main, copyCwd, copyGit, copyWrite } = await worktreeFixture();
+
+  // (a) Main has a dirty file and the copy has identical bytes (as seeded by workingCopy) -> clean.
+  await main.write('base.txt', 'seeded dirty bytes\n');
+  await copyWrite('base.txt', 'seeded dirty bytes\n');
+  // Mutual deletion on both sides -> clean.
+  await rm(join(main.cwd, 'shared.txt'));
+  await rm(join(copyCwd, 'shared.txt'));
+  expect(await previewCopyConflicts(main.cwd, copyCwd, 'en')).toEqual({
+    status: 'clean', conflicts: [], committedCount: 0, dirtyCount: 2,
+  });
+
+  // (c) Copy commits the seeded file unchanged while main still has the same dirty bytes -> clean.
+  copyGit('add', 'base.txt');
+  copyGit('commit', '-qm', 'commit seeded file unchanged');
+  expect(await previewCopyConflicts(main.cwd, copyCwd, 'en')).toEqual({
+    status: 'clean', conflicts: [], committedCount: 1, dirtyCount: 1,
+  });
+
+  // Once the copy edits that file differently -> conflict.
+  await copyWrite('base.txt', 'diverged in copy\n');
+  const diverged = await previewCopyConflicts(main.cwd, copyCwd, 'en');
+  expect(diverged.status).toBe('conflict');
+  expect(diverged.conflicts).toEqual(['base.txt']);
+
+  // Deleting on only one side (restoring main's shared.txt while copy keeps it deleted) -> conflict.
+  await main.write('shared.txt', 'restored on main\n');
+  const oneSideDeleted = await previewCopyConflicts(main.cwd, copyCwd, 'en');
+  expect(oneSideDeleted.status).toBe('conflict');
+  expect(oneSideDeleted.conflicts).toEqual(['base.txt', 'shared.txt']);
+});
+
+test('previewCopyConflicts degrades cleanly to unavailable for non-git, missing, unborn and unrelated repos', async () => {
+  const { main } = await worktreeFixture();
+  const plainDir = await temp();
+  const missingDir = join(plainDir, 'removed-copy');
+  const unborn = await repo();
+  const unrelated = await repo();
+  await unrelated.write('other.txt', 'hi\n');
+  unrelated.git('add', '.');
+  unrelated.git('commit', '-qm', 'unrelated');
+
+  for (const target of [plainDir, missingDir, unborn.cwd, unrelated.cwd]) {
+    const res = await previewCopyConflicts(main.cwd, target, 'en');
+    expect(res.status).toBe('unavailable');
+    expect(res.conflicts).toEqual([]);
+    expect(res.reason).toBeTruthy();
+  }
+});
+
+test('DiffView and openDiff render copy target label, conflict preview banner, and committed patches in TR and EN', async () => {
+  const { main, copyCwd, copyGit, copyWrite } = await worktreeFixture();
+  await copyWrite('only-committed.txt', 'hello copy\n');
+  copyGit('add', 'only-committed.txt');
+  copyGit('commit', '-qm', 'copy commit');
+
+  const changes = await listCopyChanges(copyCwd, main.cwd, 'en');
+  const cleanPreview = await previewCopyConflicts(main.cwd, copyCwd, 'en');
+  let ready = Promise.withResolvers<void>();
+  const view = new DiffView(changes.root, changes.files, () => 12, () => ready.resolve(), () => {}, 'en', {
+    committedBase: changes.committedBase, label: '@dev', preview: cleanPreview,
+  });
+  const enList = plain(view.render(80).join('\n'));
+  expect(enList).toContain('@dev · Changes · 1 file');
+  expect(enList).toContain('@dev copy · Read-only');
+  expect(enList).toContain('Merge preview: clean · 1 commit ahead');
+  expect(enList).toContain('only-committed.txt  · Committed');
+
+  view.handleInput('\r');
+  await ready.promise;
+  const enDetail = plain(view.render(80).join('\n'));
+  expect(enDetail).toContain('Committed');
+  expect(enDetail).toContain('+ hello copy');
+
+  const conflictView = new DiffView(changes.root, changes.files, () => 12, () => {}, () => {}, 'tr', {
+    committedBase: changes.committedBase,
+    label: '@dev',
+    preview: { status: 'conflict', conflicts: ['shared.txt'], committedCount: 2, dirtyCount: 1 },
+  });
+  const trLines = conflictView.render(90);
+  expect(trLines).toHaveLength(12);
+  const trScreen = plain(trLines.join('\n'));
+  expect(trScreen).toContain('@dev · Değişiklikler · 1 dosya');
+  expect(trScreen).toContain('Birleştirme önizlemesi: 1 çakışma · 2 commit önde · 1 işlenmemiş: shared.txt');
+  expect(trScreen).toContain('only-committed.txt  · İşlenmiş');
+
+  // openDiff opens the custom overlay for committed-only copy changes.
+  let opened = false;
+  const ctx = {
+    mode: 'tui',
+    cwd: main.cwd,
+    ui: {
+      notify() {},
+      async custom(factory: (ui: { size(): { rows: number }; requestRender(): void }, t: unknown, k: unknown, done: () => void) => DiffView) {
+        const instance = factory({ size: () => ({ rows: 12 }), requestRender() {} }, {}, {}, () => {});
+        expect(plain(instance.render(80).join('\n'))).toContain('@dev');
+        opened = true;
+      },
+    },
+  } as unknown as Parameters<typeof openDiff>[0];
+  await openDiff(ctx, 'en', { label: '@dev', cwd: copyCwd, mainCwd: main.cwd, preview: cleanPreview });
+  expect(opened).toBe(true);
 });

@@ -9,7 +9,7 @@ import { wrapAutocompleteProvider } from './src/composer.ts';
 import { resumeCommand } from './src/resume.ts';
 import { dispatchBlock, mountControls } from './src/controls.ts';
 import { Dashboard, openBrowser } from './src/dashboard.ts';
-import { openDiff } from './src/diff.ts';
+import { openDiff, previewCopyConflicts } from './src/diff.ts';
 import { compatible, requireSwarmHost } from './src/host.ts';
 import { branchWriter } from './src/journal.ts';
 import { Swarm } from './src/swarm.ts';
@@ -182,7 +182,7 @@ export default function activate(pi: ExtensionAPI) {
   });
 
   pi.registerCommand('swarm', {
-    description: 'Swarm · <goal> · board · agents · diff · resume [name] · web · web stop · config [edit|reset] · lang tr|en|auto · stop',
+    description: 'Swarm · <goal> · board · agents · diff [name] · resume [name] · web · web stop · config [edit|reset] · lang tr|en|auto · stop',
     getArgumentCompletions: completions,
     async handler(args, ctx) {
       if (ctx.agent.kind !== 'main') return;
@@ -222,7 +222,21 @@ export default function activate(pi: ExtensionAPI) {
         else ctx.ui.notify(t(lang, '/swarm <görev>', '/swarm <goal>'), 'info');
         return;
       }
-      if (request.action === 'diff') return openDiff(ctx, lang);
+      if (request.action === 'diff') {
+        if (!request.name) return openDiff(ctx, lang);
+        if (!current) await bind(ctx);
+        const member = current?.board.members.get(request.name);
+        if (!current?.board.goal) return ctx.ui.notify(t(lang, 'Kayıtlı ekip yok. /swarm <görev>', 'No saved team. /swarm <goal>'), 'info');
+        if (!member) return ctx.ui.notify(t(lang, `@${request.name} adında üye bulunamadı.`, `Unknown member @${request.name}.`), 'warning');
+        if (!member.integrator || !member.cwd || member.cwd === ctx.cwd) {
+          ctx.ui.notify(t(lang,
+            `@${member.name} ana çalışma dizinini paylaşıyor; ana fark açılıyor.`,
+            `@${member.name} shares the main working directory; opening main diff.`), 'info');
+          return openDiff(ctx, lang);
+        }
+        const preview = await previewCopyConflicts(ctx.cwd, member.cwd, lang);
+        return openDiff(ctx, lang, { label: `@${member.name}`, cwd: member.cwd, mainCwd: ctx.cwd, preview });
+      }
       if (!current) await bind(ctx);
       let swarm = current;
       if (!swarm) return;

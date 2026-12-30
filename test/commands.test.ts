@@ -176,6 +176,15 @@ test('an existing file or folder with the same name passes through as a path', a
   expect(addresseeVerdict('coder', team, scratch)).toEqual({ kind: 'member' });
 });
 
+test('diff subcommand parses optional worker name with or without @ without taking goal text', () => {
+  expect(parse('diff')).toEqual({ action: 'diff', name: undefined });
+  expect(parse('diff dev')).toEqual({ action: 'diff', name: 'dev' });
+  expect(parse('diff @Dev-1')).toEqual({ action: 'diff', name: 'dev-1' });
+  expect(parse('DIFF  @ui')).toEqual({ action: 'diff', name: 'ui' });
+  expect(parse('diff two branches')).toEqual({ action: 'start', goal: 'diff two branches' });
+  expect(completions('dif')?.map(item => item.value)).toContain('diff');
+});
+
 test('resume subcommand parses optional worker name without taking goal text or completions', () => {
   expect(parse('resume')).toEqual({ action: 'resume', name: undefined });
   expect(parse('resume dev')).toEqual({ action: 'resume', name: 'dev' });
@@ -229,7 +238,7 @@ test('only whole commands are reserved; a task keeps internal whitespace', () =>
   expect(parse(' web  stop ')).toEqual({ action: 'web stop' });
   expect(parse('web panelini  düzelt')).toEqual({ action: 'start', goal: 'web panelini  düzelt' });
   expect(parse('stop the timer')).toEqual({ action: 'start', goal: 'stop the timer' });
-  expect(parse('diff')).toEqual({ action: 'diff' });
+  expect(parse('diff')).toEqual({ action: 'diff', name: undefined });
 });
 
 test('only an initial, named addressee starts a private turn', () => {

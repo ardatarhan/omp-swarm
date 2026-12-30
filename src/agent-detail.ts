@@ -172,6 +172,10 @@ export class AgentDetail {
     rows.push({ text: paint('gold', t(lang, 'Görev', 'Task')) });
     paragraph(clean((member && currentAssignment(this.board, member)) || t(lang, 'Kayıtlı atama yok.', 'No assignment recorded.')));
     if (member?.paths?.length) paragraph(`${t(lang, 'Dosyalar', 'Files')}: ${flat(member.paths.join(', '))}`);
+    if (member?.integrator && member.cwd && member.cwd !== this.ctx?.cwd) {
+      const copyLabel = member.branch ? flat(member.branch) : t(lang, 'yalıtılmış', 'isolated');
+      paragraph(`${t(lang, 'Çalışma kopyası', 'Working copy')}: ${copyLabel} → @${flat(member.integrator)} · /swarm diff @${flat(member.name)}`);
+    }
     if (member?.activity) paragraph(clean(member.activity));
     if (member?.interrupted) {
       paragraph(interruptedText(lang));

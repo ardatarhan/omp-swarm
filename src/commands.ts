@@ -212,17 +212,24 @@ export function applyMentionToken(
 const actions = ['board', 'agents', 'diff', 'resume', 'web', 'web stop', 'stop'] as const;
 const choices = [...actions, 'config', 'config edit', 'config reset', ...languageModes.map(mode => `lang ${mode}`)];
 export type ResumeRequest = { action: 'resume'; name: string | undefined };
-type GeneralAction = Exclude<typeof actions[number], 'resume'>;
+export type DiffRequest = { action: 'diff'; name: string | undefined };
+type GeneralAction = Exclude<typeof actions[number], 'resume' | 'diff'>;
 type Request =
   | { action: GeneralAction | 'prompt' }
   | { action: 'start'; goal: string }
   | ResumeRequest
+  | DiffRequest
   | { action: 'lang' | 'config'; value: string };
 
 export function parse(input: string): Request {
   const goal = input.trim();
   if (!goal) return { action: 'prompt' };
   const command = goal.replace(/\s+/g, ' ');
+  const diff = /^diff(?:\s+@?([a-z][\w-]*))?$/i.exec(command);
+  if (diff) {
+    const found: DiffRequest = { action: 'diff', name: diff[1]?.toLowerCase() };
+    return found;
+  }
   const resume = /^resume(?:\s+([a-z][\w-]*))?$/i.exec(command);
   if (resume) {
     const found: ResumeRequest = { action: 'resume', name: resume[1]?.toLowerCase() };

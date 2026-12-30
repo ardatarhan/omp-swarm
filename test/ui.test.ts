@@ -1,5 +1,6 @@
 import { afterEach, expect, jest, test } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ExtensionContext } from '@oh-my-pi/pi-coding-agent';
@@ -510,4 +511,97 @@ test('graphic terminals show colored sprites, distinct wings and a stationary wa
   expect(beeSprite(0, 0)).not.toEqual(beeSprite(1, 0));
   expect(fixture(true).screen()).toMatch(/[▀▄][\s\S]*coordinator.*♛/);
   expect(fixture(false).screen()).not.toMatch(/[▀▄]/);
+});
+
+test('AgentDetail shows isolated copy branch and /swarm diff hint only for isolated copy workers', () => {
+  const { board } = fixture();
+  const mainCtx = { cwd: '/repo', sessionManager: { getBranch: () => [] } } as unknown as ExtensionContext;
+  board.update({ ...board.members.get('ui')!, cwd: '/tmp/copy-ui', branch: 'omp-swarm-ui-abc', integrator: 'coordinator' });
+  board.update({ ...board.members.get('api')!, cwd: '/repo', integrator: undefined });
+
+  const trDetail = plain(new AgentDetail(board, 'ui', mainCtx).render(120, 40).join('\n'));
+  expect(trDetail).toContain('Çalışma kopyası: omp-swarm-ui-abc');
+  expect(trDetail).toContain('/swarm diff @ui');
+
+  board.languageMode = 'en';
+  const enDetail = plain(new AgentDetail(board, 'ui', mainCtx).render(120, 40).join('\n'));
+  expect(enDetail).toContain('Working copy: omp-swarm-ui-abc');
+  expect(enDetail).toContain('/swarm diff @ui');
+
+  const sharedDetail = plain(new AgentDetail(board, 'api', mainCtx).render(120, 40).join('\n'));
+  expect(sharedDetail).not.toContain('/swarm diff @api');
+});
+
+test('BoardView pressing d opens copy diff with conflict preview for isolated copy workers and main diff otherwise', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'swarm-ui-diff-')));
+  const mainCwd = join(root, 'main');
+  const copyCwd = join(root, 'copy');
+  const gitIn = (cwd: string, ...args: string[]) => execFileSync('git', [
+    '-c', 'user.name=test', '-c', 'user.email=test@example.org', '-c', 'commit.gpgSign=false',
+    '-c', 'core.hooksPath=disabled-hooks', ...args,
+  ], { cwd, encoding: 'utf8' });
+  try {
+    mkdirSync(mainCwd, { recursive: true });
+    gitIn(mainCwd, 'init', '-q');
+    writeFileSync(join(mainCwd, 'a.txt'), 'base\n');
+    gitIn(mainCwd, 'add', '.');
+    gitIn(mainCwd, 'commit', '-qm', 'init');
+    gitIn(mainCwd, 'worktree', 'add', '-q', '-b', 'omp-swarm-ui-copy', copyCwd, 'HEAD');
+    writeFileSync(join(mainCwd, 'a.txt'), 'main dirty\n');
+    writeFileSync(join(copyCwd, 'a.txt'), 'copy dirty\n');
+
+    const { board } = fixture();
+    board.languageMode = 'en';
+    board.update({ ...board.members.get('ui')!, cwd: copyCwd, branch: 'omp-swarm-ui-copy', integrator: 'coordinator' });
+    board.update({ ...board.members.get('api')!, cwd: mainCwd, integrator: undefined });
+
+    let rendered = '';
+    let settled = Promise.withResolvers<void>();
+    const ctx = {
+      mode: 'tui',
+      cwd: mainCwd,
+      ui: {
+        notify() {},
+        async custom(factory: (ui: { size(): { rows: number }; requestRender(): void }, t: unknown, k: unknown, done: () => void) => { render(w: number): string[] }) {
+          const instance = factory({ size: () => ({ rows: 14 }), requestRender() {} }, {}, {}, () => {});
+          rendered = plain(instance.render(100).join('\n'));
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    const view = new BoardView(board, {
+      rows: () => 36, graphics: false, focus: 'agents', ctx, close() {},
+      refresh() { if (rendered) settled.resolve(); },
+    });
+    views.push(view);
+    view.render(120);
+    // Roster order: coordinator, api, monitor, narrator, test, ui -> jump to `ui` (isolated copy).
+    view.handleInput('G');
+    view.handleInput('d');
+    await settled.promise;
+    expect(rendered).toContain('@ui · Changes');
+    expect(rendered).toContain('Merge preview: 1 conflict');
+    expect(rendered).toContain('a.txt');
+
+    // Switch to posts pane and select post #2 (authored by `ui`) -> still opens `ui`'s copy diff.
+    rendered = '';
+    settled = Promise.withResolvers<void>();
+    view.handleInput('\t');
+    view.handleInput('k');
+    view.handleInput('d');
+    await settled.promise;
+    expect(rendered).toContain('@ui · Changes');
+    expect(rendered).toContain('Merge preview: 1 conflict');
+
+    // Move to post #1 (authored by `api`, shared main cwd) and press `d` -> main diff without copy label/banner.
+    rendered = '';
+    settled = Promise.withResolvers<void>();
+    view.handleInput('k');
+    view.handleInput('d');
+    await settled.promise;
+    expect(rendered).toContain('Changes · 1 file');
+    expect(rendered).not.toContain('Merge preview');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
