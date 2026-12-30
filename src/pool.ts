@@ -602,6 +602,10 @@ class Job {
         if (direct || observer(m.name)) throw new Error('Private turn or observer: cannot record test evidence');
         return swarm.recordEvidence(m.name, args as { command: string; exitCode: number });
       }
+      case 'run_check': {
+        if (direct || observer(m.name)) throw new Error('Private turn or observer: cannot run check');
+        return swarm.runCheck(m.name, args.name as string, signal);
+      }
       case 'swarm_wait': this.park(); return 'Waiting for a mention.';
       case 'read_overview': {
         const { plan, view } = swarm.overview();

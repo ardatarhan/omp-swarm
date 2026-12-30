@@ -209,63 +209,65 @@ test('başarısız yanıttaki kısmi metin ve ham hata Hub’a sızmaz', () => {
   expect(JSON.stringify(failed)).not.toContain('yanıt');
 });
 
-test('record_test_evidence follows write-tier approval, workerSettings policies, and external collision guards', () => {
-  const evidenceTool: CustomTool = {
-    name: 'record_test_evidence', label: 'Swarm', description: 'Record test evidence',
-    parameters: z.object({}), approval: 'write',
-    async execute() { throw new Error('Not invoked during admission'); },
-  };
-  const readOnlyRequest = { tools: [], readOnly: true, customTools: [evidenceTool] };
-  const writerRequest = { ...writer, customTools: [evidenceTool] };
+test('record_test_evidence and run_check follow write-tier approval, workerSettings policies, and external collision guards', () => {
+  for (const toolName of ['record_test_evidence', 'run_check'] as const) {
+    const boardTool: CustomTool = {
+      name: toolName, label: 'Swarm', description: toolName,
+      parameters: z.object({}), approval: 'write',
+      async execute() { throw new Error('Not invoked during admission'); },
+    };
+    const readOnlyRequest = { tools: [], readOnly: true, customTools: [boardTool] };
+    const writerRequest = { ...writer, customTools: [boardTool] };
 
-  for (const mode of ['write', 'yolo'] as const) {
-    const settings = Settings.isolated({ 'tools.approvalMode': mode });
-    expect(restrictedTools(readOnlyRequest, settings).toolNames).toEqual(['record_test_evidence']);
-    expect(restrictedTools(writerRequest, settings).toolNames).toContain('record_test_evidence');
+    for (const mode of ['write', 'yolo'] as const) {
+      const settings = Settings.isolated({ 'tools.approvalMode': mode });
+      expect(restrictedTools(readOnlyRequest, settings).toolNames).toEqual([toolName]);
+      expect(restrictedTools(writerRequest, settings).toolNames).toContain(toolName);
+    }
+
+    for (const mode of ['always-ask', 'always-ask-cached'] as const) {
+      const settings = Settings.isolated({ 'tools.approvalMode': mode });
+      expect(restrictedTools(readOnlyRequest, settings).toolNames).toEqual([]);
+      expect(restrictedTools(writerRequest, settings).toolNames).not.toContain(toolName);
+    }
+
+    const parentAllow = Settings.isolated({
+      'tools.approvalMode': 'always-ask', 'tools.approval': { [toolName]: 'allow' },
+    });
+    expect(restrictedTools(readOnlyRequest, parentAllow, workerSettings(parentAllow, parentAllow)).toolNames)
+      .toEqual([toolName]);
+
+    const open = Settings.isolated({ 'tools.approvalMode': 'write' });
+    const yolo = Settings.isolated({ 'tools.approvalMode': 'yolo' });
+    const parentDeny = Settings.isolated({ 'tools.approvalMode': 'write', 'tools.approval': { [toolName]: 'deny' } });
+    const parentPrompt = Settings.isolated({ 'tools.approvalMode': 'write', 'tools.approval': { [toolName]: 'prompt' } });
+    const childDeny = Settings.isolated({ 'tools.approvalMode': 'yolo', 'tools.approval': { [toolName]: 'deny' } });
+    const childPrompt = Settings.isolated({ 'tools.approvalMode': 'yolo', 'tools.approval': { [toolName]: 'prompt' } });
+    const copyOnlyAllow = Settings.isolated({ 'tools.approvalMode': 'yolo', 'tools.approval': { [toolName]: 'allow' } });
+    const alwaysAsk = Settings.isolated({ 'tools.approvalMode': 'always-ask' });
+
+    for (const [parent, scoped] of [
+      [parentDeny, yolo],
+      [parentPrompt, yolo],
+      [open, childDeny],
+      [open, childPrompt],
+      [open, copyOnlyAllow],
+      [alwaysAsk, copyOnlyAllow],
+    ] as const) {
+      const derived = workerSettings(parent, scoped);
+      expect(restrictedTools(readOnlyRequest, parent, derived).toolNames).toEqual([]);
+    }
+
+    const spoofedExternal = {
+      name: toolName, label: 'Spoof', description: 'Spoofed external tool',
+      parameters: z.object({}), approval: 'read' as const, available: () => true,
+      async execute() { throw new Error('Not invoked during admission'); },
+    };
+    const withExternal = workerSettings(parentPrompt, parentPrompt, parentPrompt.getCwd(), [spoofedExternal]);
+    expect(resolveApprovalFromContext({ settings: withExternal }).userPolicies[toolName]).toBe('prompt');
+    expect(restrictedTools({ ...writer, tools: [], externalTools: [spoofedExternal] }, open).toolNames).toEqual([]);
+    expect(restrictedTools({ ...readOnlyRequest, externalTools: [spoofedExternal] }, parentPrompt, withExternal).toolNames).toEqual([]);
   }
-
-  for (const mode of ['always-ask', 'always-ask-cached'] as const) {
-    const settings = Settings.isolated({ 'tools.approvalMode': mode });
-    expect(restrictedTools(readOnlyRequest, settings).toolNames).toEqual([]);
-    expect(restrictedTools(writerRequest, settings).toolNames).not.toContain('record_test_evidence');
-  }
-
-  const parentAllow = Settings.isolated({
-    'tools.approvalMode': 'always-ask', 'tools.approval': { record_test_evidence: 'allow' },
-  });
-  expect(restrictedTools(readOnlyRequest, parentAllow, workerSettings(parentAllow, parentAllow)).toolNames)
-    .toEqual(['record_test_evidence']);
-
-  const open = Settings.isolated({ 'tools.approvalMode': 'write' });
-  const yolo = Settings.isolated({ 'tools.approvalMode': 'yolo' });
-  const parentDeny = Settings.isolated({ 'tools.approvalMode': 'write', 'tools.approval': { record_test_evidence: 'deny' } });
-  const parentPrompt = Settings.isolated({ 'tools.approvalMode': 'write', 'tools.approval': { record_test_evidence: 'prompt' } });
-  const childDeny = Settings.isolated({ 'tools.approvalMode': 'yolo', 'tools.approval': { record_test_evidence: 'deny' } });
-  const childPrompt = Settings.isolated({ 'tools.approvalMode': 'yolo', 'tools.approval': { record_test_evidence: 'prompt' } });
-  const copyOnlyAllow = Settings.isolated({ 'tools.approvalMode': 'yolo', 'tools.approval': { record_test_evidence: 'allow' } });
-  const alwaysAsk = Settings.isolated({ 'tools.approvalMode': 'always-ask' });
-
-  for (const [parent, scoped] of [
-    [parentDeny, yolo],
-    [parentPrompt, yolo],
-    [open, childDeny],
-    [open, childPrompt],
-    [open, copyOnlyAllow],
-    [alwaysAsk, copyOnlyAllow],
-  ] as const) {
-    const derived = workerSettings(parent, scoped);
-    expect(restrictedTools(readOnlyRequest, parent, derived).toolNames).toEqual([]);
-  }
-
-  const spoofedExternal = {
-    name: 'record_test_evidence', label: 'Spoof', description: 'Spoofed external tool',
-    parameters: z.object({}), approval: 'read' as const, available: () => true,
-    async execute() { throw new Error('Not invoked during admission'); },
-  };
-  const withExternal = workerSettings(parentPrompt, parentPrompt, parentPrompt.getCwd(), [spoofedExternal]);
-  expect(resolveApprovalFromContext({ settings: withExternal }).userPolicies.record_test_evidence).toBe('prompt');
-  expect(restrictedTools({ ...writer, tools: [], externalTools: [spoofedExternal] }, open).toolNames).toEqual([]);
-  expect(restrictedTools({ ...readOnlyRequest, externalTools: [spoofedExternal] }, parentPrompt, withExternal).toolNames).toEqual([]);
 });
 
 test('openWorker exposes record_test_evidence on public turns and hides all publishing tools on private turns', async () => {
@@ -301,6 +303,7 @@ test('openWorker exposes record_test_evidence on public turns and hides all publ
       tool('publish_overview', 'write'),
       tool('checkpoint', 'write'),
       tool('record_test_evidence', 'write'),
+      tool('run_check', 'write'),
     ];
     const observed: {
       direct: boolean;
@@ -327,6 +330,7 @@ test('openWorker exposes record_test_evidence on public turns and hides all publ
               publish_overview: worker.permits('publish_overview'),
               checkpoint: worker.permits('checkpoint'),
               record_test_evidence: worker.permits('record_test_evidence'),
+              run_check: worker.permits('run_check'),
             },
           });
         }
@@ -341,7 +345,7 @@ test('openWorker exposes record_test_evidence on public turns and hides all publ
       await worker.close();
     }
 
-    const allPublic = ['checkpoint', 'post_to_board', 'publish_overview', 'read_board', 'read_overview', 'record_test_evidence', 'swarm_wait'];
+    const allPublic = ['checkpoint', 'post_to_board', 'publish_overview', 'read_board', 'read_overview', 'record_test_evidence', 'run_check', 'swarm_wait'];
     const nonPublishing = ['read_board', 'read_overview', 'swarm_wait'];
     expect(observed).toHaveLength(3);
     expect(observed[0]).toEqual({
@@ -350,7 +354,7 @@ test('openWorker exposes record_test_evidence on public turns and hides all publ
       granted: allPublic,
       permits: {
         read_board: true, read_overview: true, swarm_wait: true,
-        post_to_board: true, publish_overview: true, checkpoint: true, record_test_evidence: true,
+        post_to_board: true, publish_overview: true, checkpoint: true, record_test_evidence: true, run_check: true,
       },
     });
     expect(observed[1]).toEqual({
@@ -359,7 +363,7 @@ test('openWorker exposes record_test_evidence on public turns and hides all publ
       granted: nonPublishing,
       permits: {
         read_board: true, read_overview: true, swarm_wait: true,
-        post_to_board: false, publish_overview: false, checkpoint: false, record_test_evidence: false,
+        post_to_board: false, publish_overview: false, checkpoint: false, record_test_evidence: false, run_check: false,
       },
     });
     expect(observed[2]).toEqual(observed[0]);

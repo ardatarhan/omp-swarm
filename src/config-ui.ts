@@ -32,6 +32,12 @@ export async function showConfig(ctx: ExtensionContext, settings: ReturnType<typ
     const requirement = t(lang, 'omp-swarm gerekir', 'requires omp-swarm');
     content.push('', `compaction.model (${requirement}): ${flat(JSON.stringify(config.compactionModels))}`);
   }
+  if (Object.keys(config.checks).length) {
+    content.push('', t(lang, 'Doğrulama komutları (checks)', 'Verified checks (checks)'));
+    for (const [name, argv] of Object.entries(config.checks)) {
+      content.push(flat(`${name}  ·  ${JSON.stringify(argv)}`));
+    }
+  }
   if (ctx.mode !== 'tui') return ctx.ui.notify([title, ...content].join('\n'), 'info');
   await ctx.ui.custom<void>((ui, _theme, _keys, done) => {
     let top = 0, columns = 0;

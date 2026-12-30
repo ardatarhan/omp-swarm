@@ -71,8 +71,8 @@ export interface Worker {
 const reads = ['read', 'grep', 'find'];
 const mutations = ['edit', 'write', 'bash'];
 const builtin = [...reads, ...mutations];
-const board = ['read_board', 'post_to_board', 'swarm_wait', 'checkpoint', 'read_overview', 'publish_overview', 'codemode', 'record_test_evidence'];
-const publishes = ['post_to_board', 'publish_overview', 'checkpoint', 'record_test_evidence'];
+const board = ['read_board', 'post_to_board', 'swarm_wait', 'checkpoint', 'read_overview', 'publish_overview', 'codemode', 'record_test_evidence', 'run_check'];
+const publishes = ['post_to_board', 'publish_overview', 'checkpoint', 'record_test_evidence', 'run_check'];
 
 export function allowed(requested: readonly string[], parent: readonly string[], readOnly: boolean) {
   const safe = readOnly ? reads : builtin;

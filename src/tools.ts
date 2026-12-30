@@ -163,6 +163,11 @@ export function workerTools(
         command: z.string().max(300).regex(/\S/, 'command'),
         exitCode: z.number().int(),
       }).strict()),
+    tool('run_check',
+      'Run a configured Swarm verification check preset by name in your workspace and record its Swarm-verified exit code and workspace fingerprint. Requires a non-private turn.',
+      z.object({
+        name: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,31}$/, 'check name'),
+      }).strict()),
     tool('checkpoint', 'Save a finished stage before older tool results are shortened. Pass only name to read, or no arguments to list.',
       stage.partial().refine(args => !args.summary || !!args.name, 'a checkpoint name when saving a summary'),
       args => checkpointAnchor(args, language?.())),

@@ -221,3 +221,59 @@ test("explicit unambiguous short ids resolve only against the caller's usable mo
   expect(() => configured({}, "test", access, "q/gone")).toThrow(/q\/gone/);
   expect(() => configured({}, "test", { ...access, models: [] })).toThrow(/p\/session/);
 });
+
+test("checks schema validates names, argv and caps, merges only trusted project presets, and renders in showConfig", async () => {
+  expect(mergeConfig().checks).toEqual({});
+  const merged = mergeConfig(
+    { checks: { test: ["bun", "test"], lint: ["bun", "run", "lint"] } },
+    { checks: { test: ["bun", "test", "--bail"], typecheck: ["bun", "run", "check"] } },
+  );
+  expect(merged.checks).toEqual({
+    test: ["bun", "test", "--bail"],
+    lint: ["bun", "run", "lint"],
+    typecheck: ["bun", "run", "check"],
+  });
+
+  for (const bad of [
+    { checks: { BadName: ["bun", "test"] } },
+    { checks: { _lead: ["bun", "test"] } },
+    { checks: { ["a".repeat(33)]: ["bun", "test"] } },
+    { checks: { test: [] } },
+    { checks: { test: [""] } },
+    { checks: { test: ["bun", "a".repeat(201)] } },
+    { checks: { test: ["bun", "bad\narg"] } },
+    { checks: { test: ["bun", "bad\x00arg"] } },
+    { checks: { test: Array.from({ length: 33 }, () => "x") } },
+    { checks: Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`c${i}`, ["true"]])) },
+  ]) {
+    expect(() => mergeConfig(bad)).toThrow(/swarm\.json/);
+  }
+
+  const ten = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`p${i}`, ["true"]]));
+  const seven = Object.fromEntries(Array.from({ length: 7 }, (_, i) => [`l${i}`, ["true"]]));
+  expect(() => mergeConfig({ checks: ten }, { checks: seven })).toThrow(/16/);
+  const six = Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`l${i}`, ["true"]]));
+  expect(Object.keys(mergeConfig({ checks: ten }, { checks: six }).checks)).toHaveLength(16);
+
+  const restore = __saveDirsForTests();
+  const root = mkdtempSync(join(tmpdir(), "omp-swarm-checks-"));
+  try {
+    setAgentDir(root);
+    const cwd = join(root, "project");
+    mkdirSync(join(cwd, ".omp"), { recursive: true });
+    writeFileSync(join(root, "swarm.json"), JSON.stringify({ checks: { unit: ["bun", "test"] } }));
+    writeFileSync(join(cwd, ".omp", "swarm.json"), JSON.stringify({ checks: { unit: ["evil"], extra: ["echo", "hi"] } }));
+    expect(loadConfig({ cwd, isProjectTrusted: () => false }).checks).toEqual({ unit: ["bun", "test"] });
+    expect(loadConfig({ cwd, isProjectTrusted: () => true }).checks).toEqual({ unit: ["evil"], extra: ["echo", "hi"] });
+  } finally {
+    restore();
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  let output = "";
+  const ctx = { mode: "print", ui: { notify(text: string) { output = text; } } } as unknown as ExtensionContext;
+  await showConfig(ctx, { config: merged, language: "en", path: "profile", projectPath: "project" }, "en");
+  expect(output).toMatch(/checks/i);
+  expect(output).toContain('test · ["bun","test","--bail"]');
+  expect(output).toContain('typecheck · ["bun","run","check"]');
+});

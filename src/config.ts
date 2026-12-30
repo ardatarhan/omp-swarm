@@ -5,6 +5,10 @@ import { getAgentDir, getProjectAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { languageModes } from "./language.ts";
 
 const workerName = /^[a-z][a-z0-9_-]{0,30}$/;
+const checkName = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const checkArg = z.string().min(1).max(200).refine(s => !/[\u0000-\u001f\u007f]/.test(s), "no control characters");
+const checksSchema = z.record(z.string().regex(checkName), z.array(checkArg).min(1).max(32))
+  .refine(c => Object.keys(c).length <= 16, "at most 16 checks");
 const cap = z.number().int().min(1).max(12);
 const modelId = z.string().regex(/^[^/\s]+\/\S+$/);
 const names = z.array(z.string().regex(/\S/));
@@ -23,6 +27,7 @@ const configSchema = z.object({
   extraTools: z.array(z.string().regex(/^[\w.-]+$/)).optional(),
   models: z.record(z.string().regex(workerName), roleSchema).optional(),
   compaction: z.object({ model: z.union([modelId, z.array(modelId)]).optional() }).strict().optional(),
+  checks: checksSchema.optional(),
 }).strict();
 
 export type RoleConfig = z.infer<typeof roleSchema>;
@@ -48,6 +53,7 @@ export type SwarmConfig = {
   /** Even an empty intersection overrides OMP's automatic model selection. */
   compactionConfigured?: true;
   maxWorkers: number;
+  checks: Record<string, string[]>;
   /** Project-only roles must still count toward their original profile pool. */
   profileLimits?: RoleModels;
 };
@@ -145,11 +151,18 @@ function merge(profile: SwarmFile, project: SwarmFile): SwarmConfig {
   }));
   const ceiling = list(profile.compaction?.model);
   const requested = list(project.compaction?.model);
+  const checks = Object.fromEntries(
+    Object.entries({ ...(profile.checks ?? {}), ...(project.checks ?? {}) }).map(([key, argv]) => [key, [...argv]]),
+  );
+  if (Object.keys(checks).length > 16) {
+    throw new Error("Invalid swarm.json: checks at most 16 checks across profile and project");
+  }
   const config: SwarmConfig = {
     models,
     extraTools: narrow([...new Set(profile.extraTools)], project.extraTools),
     compactionModels: ceiling ? narrow(ceiling, requested) : requested ?? [],
     maxWorkers: Math.min(profile.maxWorkers ?? 12, project.maxWorkers ?? 12),
+    checks,
   };
   if (ceiling !== undefined || requested !== undefined) config.compactionConfigured = true;
   if (roles.size > Object.keys(base).length && Object.values(base).some(role => role.max)) config.profileLimits = base;

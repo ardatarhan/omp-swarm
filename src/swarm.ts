@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { formatPost, observer, type Board, type BoardEvent, type Member, type Narration, type Post, type Stage } from './board.ts';
-import { computeWorkspaceFingerprint, EvidenceError, type EvidenceRecord } from './evidence.ts';
+import { computeWorkspaceFingerprint, EvidenceError, runCheck as executeCheck, type EvidenceRecord } from './evidence.ts';
 import { canonical } from './claims.ts';
 import { admit, configured, describeLimits, describeRoles, loadConfig, missing, type MemberSettings } from './config.ts';
 import { externalTools } from './external.ts';
@@ -198,8 +198,10 @@ export class Swarm {
     // Only schema-constrained role names and numeric limits belong in the system prompt.
     // Project-selected skill names, goal text, posts and member reports are untrusted.
     const roles = Object.fromEntries(Object.keys(config.models).map(name => [name, {}]));
+    const checkNames = Object.keys(config.checks);
     return [bundled('coordinator'), bundled('pane'), describeRoles(roles), describeLimits(config),
       `Maximum live workers: ${config.maxWorkers}.`,
+      checkNames.length ? `Configured verified checks (run_check): ${checkNames.join(', ')}.` : '',
       this.board.dispatch === 'assigned' ? '' : assigned,
     ].filter(Boolean).join('\n\n');
   }
@@ -640,6 +642,11 @@ export class Swarm {
     }
     const command = rawCommand;
     if (!command) throw new Error(t(language, 'Bir komut belirtin.', 'Provide a command.'));
+    if (/^check:/i.test(command)) {
+      throw new Error(t(language,
+        '"check:" öneki Swarm doğrulamalı kontroller için ayrılmıştır; yapılandırılmış kontrolleri run_check ile çalıştırın.',
+        'The "check:" prefix is reserved for Swarm-verified checks; run configured presets with run_check.'));
+    }
     if (command.length > 300) throw new Error(t(language, 'Komut 300 karakteri aşıyor; kısaltıp yeniden deneyin.', 'Command exceeds 300 characters; shorten it and retry.'));
     // Compute every async value (including scope) before the freshness check so no await remains before recording.
     let fingerprint: string;
@@ -654,18 +661,77 @@ export class Swarm {
         'Kanıt hesaplanırken görev, üye durumu veya oturum değişti; kayıt iptal edildi.',
         'Task, member state or session changed while computing evidence; recording cancelled.'));
     }
+    if (this.board.evidence.some(item => item.command === command && item.source === 'verified')) {
+      throw new Error(t(language,
+        'Swarm doğrulamalı bir kontrol kaydı worker beyanıyla ezilemez; run_check ile yeniden çalıştırın.',
+        'A Swarm-verified check record cannot be overwritten with worker-reported evidence; re-run it with run_check.'));
+    }
     if (this.board.evidence.length >= 40 && !this.board.evidence.some(item => item.command === command)) {
       throw new Error(t(language,
         'En fazla 40 farklı komut için kanıt tutulabilir; var olan bir komutu güncelleyin veya yeni görev başlatın.',
         'Evidence is capped at 40 distinct commands; update an existing command or start a new task.'));
     }
     const record: EvidenceRecord = {
-      by: name, command, exitCode: input.exitCode, fingerprint, scope,
+      by: name, command, exitCode: input.exitCode, fingerprint, scope, source: 'reported',
     };
     this.board.record({ type: 'evidence', evidence: record });
     return t(language,
       `Kanıt kaydedildi: "${command}" çıkış kodu ${input.exitCode} (worker beyanı; Swarm komutu çalıştırmadı), ${scope === 'main' ? 'ana' : 'kopya'} çalışma alanı parmak izi ${fingerprint.slice(0, 12)}.`,
       `Evidence recorded: "${command}" exit code ${input.exitCode} (worker-reported; Swarm did not run the command), ${scope} workspace fingerprint ${fingerprint.slice(0, 12)}.`);
+  }
+
+  /** Executes a configured check preset directly in the worker's workspace and records Swarm-verified evidence. */
+  async runCheck(name: string, checkName: string, signal?: AbortSignal): Promise<string> {
+    this.assertActive();
+    signal?.throwIfAborted();
+    const m = this.member(name);
+    const { language } = this.board;
+    if (observer(name)) throw new Error(t(language, 'Gözlemciler doğrulama komutu çalıştıramaz.', 'Observers cannot run verification checks.'));
+    const checks = loadConfig(this.ctx).checks;
+    const argv = Object.hasOwn(checks, checkName) ? checks[checkName] : undefined;
+    if (!argv) {
+      const names = Object.keys(checks);
+      if (names.length) {
+        throw new Error(t(language,
+          `Bilinmeyen doğrulama komutu "${checkName}". Yapılandırılmış komutlar: ${names.join(', ')}.`,
+          `Unknown check "${checkName}". Configured checks: ${names.join(', ')}.`));
+      }
+      throw new Error(t(language,
+        `Bilinmeyen doğrulama komutu "${checkName}". Yapılandırılmış doğrulama komutu yok (swarm.json checks).`,
+        `Unknown check "${checkName}". No checks are configured (swarm.json checks).`));
+    }
+    const goalVersion = this.goalVersion;
+    const result = await executeCheck(m.cwd, argv, { signal });
+    signal?.throwIfAborted();
+    let fingerprint: string;
+    try {
+      fingerprint = await computeWorkspaceFingerprint(m.cwd);
+    } catch (error) {
+      throw new Error(evidenceErrorText(error, language, language === 'tr' ? 'komutun' : 'the command workspace'));
+    }
+    const scope: EvidenceRecord['scope'] = (await canonical(m.cwd, '.')) === (await canonical(this.ctx.cwd, '.')) ? 'main' : 'copy';
+    signal?.throwIfAborted();
+    if (!this.active || goalVersion !== this.goalVersion || this.board.members.get(name) !== m || m.state === 'killed') {
+      throw new Error(t(language,
+        'Doğrulama komutu çalışırken görev, üye durumu veya oturum değişti; kayıt iptal edildi.',
+        'Task, member state or session changed while running check; recording cancelled.'));
+    }
+    const command = `check:${checkName}`;
+    if (this.board.evidence.length >= 40 && !this.board.evidence.some(item => item.command === command)) {
+      throw new Error(t(language,
+        'En fazla 40 farklı komut için kanıt tutulabilir; var olan bir komutu güncelleyin veya yeni görev başlatın.',
+        'Evidence is capped at 40 distinct commands; update an existing command or start a new task.'));
+    }
+    const record: EvidenceRecord = {
+      by: name, command, check: checkName, source: 'verified', exitCode: result.exitCode, fingerprint, scope,
+    };
+    this.board.record({ type: 'evidence', evidence: record });
+    const timeoutNote = result.timedOut ? t(language, ' [zaman aşımı]', ' [timed out]') : '';
+    const header = t(language,
+      `Doğrulama tamamlandı: "${checkName}" çıkış kodu ${result.exitCode}${timeoutNote} (Swarm tarafından doğrulandı, ${result.durationMs}ms), ${scope === 'main' ? 'ana' : 'kopya'} çalışma alanı parmak izi ${fingerprint.slice(0, 12)}.`,
+      `Check finished: "${checkName}" exit code ${result.exitCode}${timeoutNote} (verified by Swarm, ${result.durationMs}ms), ${scope} workspace fingerprint ${fingerprint.slice(0, 12)}.`);
+    const excerpt = result.output.trim();
+    return excerpt ? `${header}\n${excerpt}` : header;
   }
 
   private async checkEvidence(): Promise<string | undefined> {
@@ -681,25 +747,33 @@ export class Swarm {
     const problems: string[] = [];
     for (const record of records) {
       const reasons: string[] = [];
+      const provenance = record.source === 'verified'
+        ? t(lang, 'Swarm doğrulamalı', 'Swarm-verified')
+        : t(lang, 'worker beyanı', 'worker-reported');
       if (record.exitCode !== 0) {
-        reasons.push(t(lang, `çıkış kodu 0 değil: ${record.exitCode} (worker beyanı)`, `exit code is not 0: ${record.exitCode} (worker-reported)`)
-          );
+        reasons.push(t(lang, `çıkış kodu 0 değil: ${record.exitCode} (${provenance})`, `exit code is not 0: ${record.exitCode} (${provenance})`));
       }
       if (record.fingerprint !== current) {
         reasons.push(t(lang,
           `eski kanıt: çalışma ağacı içeriği kayıt anıyla eşleşmiyor${record.scope === 'copy' ? ' (kopyada alınmış kanıt ana ağaç içeriğiyle aynı değil)' : ''}`,
           `stale evidence: working tree content no longer matches the recorded fingerprint${record.scope === 'copy' ? ' (evidence recorded in the copy does not match the main tree)' : ''}`));
       }
-      if (reasons.length) problems.push(`"${record.command}" (${t(lang, 'kaydeden', 'by')} @${record.by}): ${reasons.join('; ')}`);
+      if (reasons.length) problems.push(`"${record.command}" (${t(lang, 'kaydeden', 'by')} @${record.by}, ${provenance}): ${reasons.join('; ')}`);
     }
     if (!problems.length) return undefined;
-    return t(lang,
-      'Kanıt kontrolü başarısız; finish reddedildi (çıkış kodları worker beyanıdır, Swarm komutları çalıştırmaz):\n- ',
-      'Evidence check failed; finish rejected (exit codes are worker-reported; Swarm never runs commands):\n- ')
+    const hasReported = records.some(record => record.source !== 'verified');
+    const header = hasReported
+      ? t(lang,
+          'Kanıt kontrolü başarısız; finish reddedildi (worker beyanı çıkış kodları işçi bildirimidir; Swarm doğrulamalı kontroller doğrudan çalıştırılır):\n- ',
+          'Evidence check failed; finish rejected (worker-reported exit codes are self-declared; Swarm-verified checks are executed directly):\n- ')
+      : t(lang,
+          'Kanıt kontrolü başarısız; finish reddedildi (Swarm doğrulamalı):\n- ',
+          'Evidence check failed; finish rejected (Swarm-verified):\n- ');
+    return header
       + problems.join('\n- ')
       + t(lang,
-        ' Komutu güncel ağaçta yeniden çalıştırıp record_test_evidence ile yeniden kaydedin.',
-        ' Re-run the command on the current tree and record it again with record_test_evidence.');
+        ' Komutu güncel ağaçta yeniden çalıştırıp record_test_evidence veya run_check ile yeniden kaydedin.',
+        ' Re-run the command on the current tree and record it again with record_test_evidence or run_check.');
   }
 
   private async finish(summary?: string, signal?: AbortSignal) {

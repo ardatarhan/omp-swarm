@@ -1113,3 +1113,120 @@ test('input hook blocks retired and near-miss addressees on the real board witho
   expect(liveRecipients(board.members.values())).not.toContain('coordinator');
   expect(warnings.some(text => text.includes('@coordinator'))).toBe(false);
 }, 20000);
+
+test('Swarm.runCheck executes configured presets, records verified evidence, surfaces provenance in finish and coordinatorPrompt, and validates replay', async () => {
+  const { swarm, board, branch, cwd, finish, park } = await evidenceFixture();
+  // No checks configured -> localized unknown check error states none configured.
+  await expect(swarm.runCheck('dev', 'unit')).rejects.toThrow(/yok|no checks/i);
+  expect(swarm.coordinatorPrompt()).not.toContain('Configured verified checks');
+
+  // Configure checks in trusted .omp/swarm.json.
+  writeFileSync(join(cwd, '.omp', 'swarm.json'), JSON.stringify({
+    checks: {
+      unit: [process.execPath, '-e', 'console.log("all-green")'],
+      failing: [process.execPath, '-e', 'console.error("broken"); process.exit(2)'],
+      slow: [process.execPath, '-e', 'setTimeout(() => {}, 5000)'],
+    },
+  }));
+  expect(swarm.coordinatorPrompt()).toContain('Configured verified checks (run_check): unit, failing, slow.');
+
+  // Unknown check lists configured names.
+  await expect(swarm.runCheck('dev', 'missing')).rejects.toThrow(/unit.*failing/);
+  // Observer cannot run checks.
+  await expect(swarm.runCheck('monitor', 'unit')).rejects.toThrow(/Gözlemci|Observer/i);
+  // recordEvidence cannot spoof the reserved check: namespace even before any verified record exists.
+  expect(board.evidence).toEqual([]);
+  await expect(swarm.recordEvidence('dev', { command: 'check:unit', exitCode: 0 })).rejects.toThrow(/run_check/i);
+  await expect(swarm.recordEvidence('dev', { command: '  CHECK:unit  ', exitCode: 0 })).rejects.toThrow(/run_check/i);
+  expect(board.evidence).toEqual([]);
+
+  // Passing verified check records evidence and satisfies finish.
+  const okSummary = await swarm.runCheck('dev', 'unit');
+  expect(okSummary).toContain('unit');
+  expect(okSummary).toContain('Swarm tarafından doğrulandı');
+  expect(okSummary).toContain('all-green');
+  expect(board.evidence).toHaveLength(1);
+  expect(board.evidence[0]).toMatchObject({
+    by: 'dev', command: 'check:unit', check: 'unit', source: 'verified', exitCode: 0, scope: 'main',
+  });
+  await finish();
+  expect(board.completed).toBe(true);
+
+  // New goal in English: failing verified check blocks finish with Swarm-verified provenance,
+  // and worker-reported recordEvidence cannot overwrite a verified check record.
+  await swarm.start('Verify EN');
+  swarm.setLanguage('en');
+  swarm.post('coordinator', '@dev run checks');
+  park('dev');
+  const failSummary = await swarm.runCheck('dev', 'failing');
+  expect(failSummary).toContain('verified by Swarm');
+  expect(failSummary).toContain('exit code 2');
+  expect(failSummary).toContain('broken');
+  await expect(swarm.recordEvidence('dev', { command: 'check:failing', exitCode: 0 })).rejects.toThrow(/run_check/i);
+  await swarm.recordEvidence('dev', { command: 'bun test', exitCode: 1 });
+  const finishErr = await finish().then(() => undefined, e => e as Error);
+  expect(finishErr).toBeInstanceOf(Error);
+  expect(finishErr!.message).toContain('check:failing');
+  expect(finishErr!.message).toContain('Swarm-verified');
+  expect(finishErr!.message).toContain('worker-reported');
+
+  // Re-running a check after fixing (or updating an existing check when at 40-command cap) updates the record cleanly.
+  writeFileSync(join(cwd, '.omp', 'swarm.json'), JSON.stringify({
+    checks: {
+      unit: [process.execPath, '-e', 'console.log("ok")'],
+      failing: [process.execPath, '-e', 'console.log("fixed")'],
+    },
+  }));
+  await swarm.runCheck('dev', 'failing');
+  await swarm.recordEvidence('dev', { command: 'bun test', exitCode: 0 });
+  expect(board.evidence.find(e => e.command === 'check:failing')?.exitCode).toBe(0);
+
+  // Journal replay preserves valid verified/reported fields and rejects invalid source/check values.
+  const validCount = restore(swarm.pi, swarm.ctx).evidence.length;
+  expect(validCount).toBe(2);
+  expect(restore(swarm.pi, swarm.ctx).evidence.find(e => e.command === 'check:failing')).toMatchObject({
+    check: 'failing', source: 'verified', exitCode: 0,
+  });
+  branch.push(
+    { type: 'custom', customType: 'omp-swarm.v1', data: { type: 'evidence', evidence: { by: 'dev', command: 'check:bad1', exitCode: 0, fingerprint: 'abc', scope: 'main', source: 'forged' } } as unknown as BoardEvent },
+    { type: 'custom', customType: 'omp-swarm.v1', data: { type: 'evidence', evidence: { by: 'dev', command: 'check:bad2', exitCode: 0, fingerprint: 'abc', scope: 'main', check: '' } } as unknown as BoardEvent },
+  );
+  expect(restore(swarm.pi, swarm.ctx).evidence).toHaveLength(validCount);
+
+  // Untrusted project cannot supply checks.
+  const origTrusted = swarm.ctx.isProjectTrusted;
+  swarm.ctx.isProjectTrusted = () => false;
+  try {
+    await expect(swarm.runCheck('dev', 'unit')).rejects.toThrow(/no checks/i);
+  } finally {
+    swarm.ctx.isProjectTrusted = origTrusted;
+  }
+
+  // Freshness check discards result when goal changes mid-check.
+  writeFileSync(join(cwd, '.omp', 'swarm.json'), JSON.stringify({
+    checks: { delay: [process.execPath, '-e', 'setTimeout(() => {}, 80)'] },
+  }));
+  const pending = swarm.runCheck('dev', 'delay');
+  (swarm as unknown as { goalVersion: number }).goalVersion++;
+  await expect(pending).rejects.toThrow(/changed|değişti/i);
+  expect(board.evidence.some(e => e.command === 'check:delay')).toBe(false);
+
+  // At the 40-command cap, updating an existing check succeeds while adding a 41st command rejects.
+  writeFileSync(join(cwd, '.omp', 'swarm.json'), JSON.stringify({
+    checks: {
+      unit: [process.execPath, '-e', 'console.log("ok")'],
+      extra: [process.execPath, '-e', 'console.log("new")'],
+    },
+  }));
+  await swarm.start('Cap test');
+  swarm.post('coordinator', '@dev cap');
+  park('dev');
+  await swarm.runCheck('dev', 'unit');
+  for (let i = 0; i < 39; i++) {
+    await swarm.recordEvidence('dev', { command: `fill-${i}`, exitCode: 0 });
+  }
+  expect(board.evidence).toHaveLength(40);
+  await expect(swarm.runCheck('dev', 'extra')).rejects.toThrow(/40/);
+  await swarm.runCheck('dev', 'unit');
+  expect(board.evidence).toHaveLength(40);
+});

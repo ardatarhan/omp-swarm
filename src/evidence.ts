@@ -22,7 +22,87 @@ export type EvidenceRecord = {
   exitCode: number;
   fingerprint: string;
   scope: 'main' | 'copy';
+  source?: 'verified' | 'reported';
+  check?: string;
 };
+
+export type CheckRunResult = {
+  exitCode: number;
+  output: string;
+  timedOut: boolean;
+  durationMs: number;
+};
+
+const MAX_CHECK_OUTPUT_CHARS = 4000;
+const ANSI_ESCAPE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+const CONTROL_CHARS = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g;
+
+function cleanCheckOutput(stdout?: string, stderr?: string): string {
+  const parts: string[] = [];
+  if (stdout) parts.push(stdout);
+  if (stderr) parts.push(stderr);
+  let combined = '';
+  if (parts.length === 2) combined = parts[0].endsWith('\n') ? `${parts[0]}${parts[1]}` : `${parts[0]}\n${parts[1]}`;
+  else combined = parts[0] ?? '';
+  const cleaned = combined.replace(/\r\n/g, '\n').replace(ANSI_ESCAPE, '').replace(CONTROL_CHARS, '');
+  if (cleaned.length <= MAX_CHECK_OUTPUT_CHARS) return cleaned;
+  const tail = cleaned.slice(-(MAX_CHECK_OUTPUT_CHARS - 2)).replace(/^[\udc00-\udfff]/, '');
+  return `…\n${tail}`;
+}
+
+export async function runCheck(
+  cwd: string,
+  argv: readonly string[],
+  options?: { signal?: AbortSignal; timeoutMs?: number; maxOutputBytes?: number },
+): Promise<CheckRunResult> {
+  if (!argv.length) throw new Error('Check command argv must not be empty');
+  options?.signal?.throwIfAborted();
+  const started = Date.now();
+  try {
+    const { stdout, stderr } = await runFile(argv[0], argv.slice(1), {
+      cwd,
+      shell: false,
+      encoding: 'utf8',
+      timeout: options?.timeoutMs ?? 120_000,
+      maxBuffer: options?.maxOutputBytes ?? 2 * 1024 * 1024,
+      signal: options?.signal,
+    });
+    return {
+      exitCode: 0,
+      output: cleanCheckOutput(stdout, stderr),
+      timedOut: false,
+      durationMs: Date.now() - started,
+    };
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException & {
+      code?: string | number | null;
+      killed?: boolean;
+      stdout?: string;
+      stderr?: string;
+    };
+    if (options?.signal?.aborted || err.name === 'AbortError' || err.code === 'ABORT_ERR') throw error;
+    if (err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw error;
+    if (err.code === 'ENOENT') throw new Error(`Check executable not found: ${argv[0]}`);
+    const durationMs = Date.now() - started;
+    if (err.killed) {
+      return {
+        exitCode: 124,
+        output: cleanCheckOutput(err.stdout, err.stderr),
+        timedOut: true,
+        durationMs,
+      };
+    }
+    if (typeof err.code === 'number') {
+      return {
+        exitCode: err.code,
+        output: cleanCheckOutput(err.stdout, err.stderr),
+        timedOut: false,
+        durationMs,
+      };
+    }
+    throw error;
+  }
+}
 
 export async function repoRoot(cwd: string): Promise<string> {
   const root = (await git(cwd, ['rev-parse', '--show-toplevel'])).trim();

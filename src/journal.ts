@@ -31,7 +31,9 @@ function replayable(event: BoardEvent, nextPost: number): boolean {
       return record === undefined || (record !== null && typeof record === "object" &&
         typeof record.command === "string" && record.command.length > 0 &&
         Number.isInteger(record.exitCode) && typeof record.fingerprint === "string" &&
-        typeof record.by === "string" && (record.scope === "main" || record.scope === "copy"));
+        typeof record.by === "string" && (record.scope === "main" || record.scope === "copy") &&
+        (record.source === undefined || record.source === "verified" || record.source === "reported") &&
+        (record.check === undefined || (typeof record.check === "string" && record.check.length > 0)));
     }
     case "plan":
       return !!event.plan?.goal && !!event.plan.tasks && Array.isArray(event.plan.threads);
