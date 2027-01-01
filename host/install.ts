@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 
-const version = '19.8.14';
+const version = '19.9.1';
 const prefix = join(homedir(), '.local');
 const base = join(prefix, 'share', 'omp-swarm');
 const link = join(prefix, 'bin', 'omp-swarm');

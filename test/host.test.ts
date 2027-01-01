@@ -9,7 +9,7 @@ import {
 } from '@oh-my-pi/pi-coding-agent';
 import { lookup } from '@oh-my-pi/pi-coding-agent/config/registry';
 import { resolveApproval, resolveApprovalFromContext } from '@oh-my-pi/pi-coding-agent/tools/approval';
-import { allowed, compatible, hubMessage, hubResult, openWorker, restrictedTools, retireWhenIdle, turnLimit, workerSettings } from '../src/host.ts';
+import { allowed, compatible, hubMessage, hubResult, openWorker, restrictedTools, retireWhenIdle, supportedVersion, turnLimit, workerSettings } from '../src/host.ts';
 
 test('ana oturumdan kapalı araç rol ile açılmaz', () => {
   expect(allowed(['read', 'edit', 'task'], ['read', 'task'], false)).toEqual(['read']);
@@ -168,6 +168,26 @@ test('English Hub notices distinguish a queued handoff from completion without e
   expect(hubResult('public', 'Özel tur tamamlandı.', 'en')).toBe('Özel tur tamamlandı.');
   expect(turnLimit(undefined, undefined, 0, false, 'en')?.message).toMatch(/timed out/i);
   expect(compatible({} as Parameters<typeof compatible>[0], 'en')).toMatch(/cannot start.*Hub/i);
+});
+
+test('supportedVersion accepts OMP 19.8.14+ within 19.x and rejects older, prerelease 19.8.14, 20.x, and invalid strings', () => {
+  for (const ok of ['19.8.14', '19.8.15', '19.9.0', '19.9.1', '19.9.2-beta.1', '19.10.0', '19.8.14+build.1']) {
+    expect(supportedVersion(ok), ok).toBe(true);
+  }
+  for (const bad of ['19.8.13', '19.8.14-rc.1', '19.7.99', '18.9.1', '20.0.0', '20.0.0-alpha.1', '19.9', 'v19.9.1', '', 'invalid']) {
+    expect(supportedVersion(bad), bad).toBe(false);
+  }
+  // compatible() passes the version check on installed 19.9.1 and fails closed on missing runtime APIs.
+  expect(compatible({} as Parameters<typeof compatible>[0], 'tr')).toMatch(/ctx\.startAgent/);
+  expect(compatible({ startAgent() {} } as unknown as Parameters<typeof compatible>[0], 'en')).toMatch(/Cannot inherit/);
+  const fullCtx = {
+    startAgent() {},
+    modelRegistry: {
+      authStorage: {},
+      mirrorInputs: () => ({ settings: { cloneForCwd() {} } }),
+    },
+  } as unknown as Parameters<typeof compatible>[0];
+  expect(compatible(fullCtx, 'en')).toBeUndefined();
 });
 
 test('kayıt kapanırken kabul edilen Hub turu tamamlanmadan kayıt değişmez', async () => {

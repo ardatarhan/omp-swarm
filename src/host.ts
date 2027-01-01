@@ -189,10 +189,21 @@ export function requireSwarmHost(ctx: ExtensionContext, config: SwarmConfig, lan
     'Use the omp-swarm launcher for extraTools or compaction.model.'));
 }
 
+export function supportedVersion(version: string): boolean {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(version);
+  if (!match) return false;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  const patch = Number(match[3]);
+  const prerelease = match[4];
+  return major === 19 && (minor > 8 || (minor === 8 && (patch > 14 || (patch === 14 && !prerelease))));
+}
+
 export function compatible(ctx: ExtensionContext, language: Language = 'tr'): string | undefined {
   // restrictToolNames and allowRestrictedCustomTools are SDK options, not runtime feature flags.
-  if (VERSION !== '19.8.14' || typeof createAgentSession !== 'function') {
-    return t(language, 'Kısıtlı işçi araçları için OMP 19.8.14 gerekir.', 'Restricted worker tools require OMP 19.8.14.');
+  if (!supportedVersion(VERSION) || typeof createAgentSession !== 'function') {
+    return t(language, 'Kısıtlı işçi araçları için OMP 19.8.14+ (19.x) gerekir.',
+      'Restricted worker tools require OMP 19.8.14+ (19.x).');
   }
   if (typeof ctx.startAgent !== 'function') return t(language,
     'Agent Hub başlatılamıyor: ctx.startAgent yok.', 'Cannot start Agent Hub: ctx.startAgent is unavailable.');
