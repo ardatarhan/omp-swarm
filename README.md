@@ -25,7 +25,7 @@ Give **Oh My Pi** a goal. Your conversation becomes the coordinator, and agents 
 
 Swarm uses your OMP models, credentials, sessions, and Agent Hub. No extra API key or hosted service is required.
 
-With [Oh My Pi](https://omp.sh/) **19.8.14** and [Bun](https://bun.sh/) **1.5** installed, run this once in your shell:
+With [Oh My Pi](https://omp.sh/) **19.8.14+** (`19.x`, tested on **19.9.1**) and [Bun](https://bun.sh/) **1.5** installed, run this once in your shell:
 
 ```sh
 omp plugin install "github:ardatarhan/omp-swarm#v0.1.1"
@@ -44,7 +44,7 @@ The package name is **`@ardatarhan/omp-swarm`**. The unscoped npm package `omp-s
 
 ## Full installation
 
-Choose this **instead of** the standard install for approved extension and MCP tools, ordered summaries, large checkpoints, Codemode with protected values, and native mouse-wheel input. You'll need OMP 19.8.14, Bun 1.5, `patch` and `npx` on macOS or Linux. If you installed the standard plugin first, run `omp plugin uninstall @ardatarhan/omp-swarm` before switching.
+Choose this **instead of** the standard install for approved extension and MCP tools, ordered summaries, large checkpoints, Codemode with protected values, and native mouse-wheel input. You'll need OMP 19.9.1, Bun 1.5, `patch` and `npx` on macOS or Linux. If you installed the standard plugin first, run `omp plugin uninstall @ardatarhan/omp-swarm` before switching.
 
 ```sh
 npx --yes --package=https://github.com/ardatarhan/omp-swarm/releases/download/v0.1.1/ardatarhan-omp-swarm-0.1.1.tgz omp-swarm-setup
