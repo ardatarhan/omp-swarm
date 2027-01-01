@@ -43,6 +43,20 @@ export async function showConfig(ctx: ExtensionContext, settings: ReturnType<typ
       content.push(flat(`${name}  ·  ${JSON.stringify(argv)}`));
     }
   }
+  if (Object.keys(config.presets).length) {
+    content.push('', t(lang, 'Ekip şablonları (presets)', 'Team presets (presets)'));
+    for (const [name, preset] of Object.entries(config.presets)) {
+      const roster = preset.members.map(m =>
+        `${m.name}${m.count && m.count > 1 ? `×${m.count}` : ''}${m.readOnly ? ' [ro]' : ''}`).join(', ');
+      const caps = [
+        ...(preset.maxWorkers !== undefined ? [`maxWorkers: ${preset.maxWorkers}`] : []),
+        ...(preset.maxTokens !== undefined ? [`maxTokens: ${preset.maxTokens}`] : []),
+        ...(preset.maxTurns !== undefined ? [`maxTurns: ${preset.maxTurns}`] : []),
+      ];
+      const checks = preset.checks?.length ? `checks: ${preset.checks.join(', ')}` : '';
+      content.push(flat([name, roster, ...caps, ...(checks ? [checks] : [])].join('  ·  ')));
+    }
+  }
   if (ctx.mode !== 'tui') return ctx.ui.notify([title, ...content].join('\n'), 'info');
   await ctx.ui.custom<void>((ui, _theme, _keys, done) => {
     let top = 0, columns = 0;

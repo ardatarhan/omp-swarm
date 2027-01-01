@@ -6,6 +6,7 @@ import { languageModes } from "./language.ts";
 
 const workerName = /^[a-z][a-z0-9_-]{0,30}$/;
 const checkName = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const presetName = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const checkArg = z.string().min(1).max(200).refine(s => !/[\u0000-\u001f\u007f]/.test(s), "no control characters");
 const checksSchema = z.record(z.string().regex(checkName), z.array(checkArg).min(1).max(32))
   .refine(c => Object.keys(c).length <= 16, "at most 16 checks");
@@ -14,6 +15,26 @@ const tokenCap = z.number().int().min(1000).max(100_000_000);
 const turnCap = z.number().int().min(1).max(1000);
 const modelId = z.string().regex(/^[^/\s]+\/\S+$/);
 const names = z.array(z.string().regex(/\S/));
+const presetMemberSchema = z.object({
+  name: z.string().regex(workerName),
+  count: cap.optional(),
+  readOnly: z.boolean().optional(),
+  paths: z.array(z.string().min(1).max(4096).regex(/\S/)).max(128).optional(),
+  workspace: z.enum(["shared", "copy"]).optional(),
+  maxTokens: tokenCap.optional(),
+  maxTurns: turnCap.optional(),
+  brief: z.string().min(1).max(500).regex(/\S/).optional(),
+}).strict();
+const presetSchema = z.object({
+  description: z.string().min(1).max(160).regex(/\S/).optional(),
+  maxWorkers: cap.optional(),
+  maxTokens: tokenCap.optional(),
+  maxTurns: turnCap.optional(),
+  checks: z.array(z.string().regex(checkName)).max(16).optional(),
+  members: z.array(presetMemberSchema).min(1).max(12),
+}).strict();
+const presetsSchema = z.record(z.string().regex(presetName), presetSchema)
+  .refine(p => Object.keys(p).length <= 16, "at most 16 presets");
 const roleSchema = z.object({
   model: z.union([modelId, z.array(modelId).min(1)]).optional(),
   spread: z.boolean().optional(),
@@ -34,10 +55,22 @@ const configSchema = z.object({
   models: z.record(z.string().regex(workerName), roleSchema).optional(),
   compaction: z.object({ model: z.union([modelId, z.array(modelId)]).optional() }).strict().optional(),
   checks: checksSchema.optional(),
+  presets: presetsSchema.optional(),
 }).strict();
 
 export type RoleConfig = z.infer<typeof roleSchema>;
 export type RoleModels = Record<string, RoleConfig>;
+export type PresetMember = z.infer<typeof presetMemberSchema>;
+export type PresetConfig = z.infer<typeof presetSchema>;
+export type ResolvedPreset = {
+  name: string;
+  description?: string;
+  maxWorkers: number;
+  maxTokens?: number;
+  maxTurns?: number;
+  checks: string[];
+  members: PresetMember[];
+};
 export type SwarmFile = z.infer<typeof configSchema>;
 
 export function defaultProfile(): SwarmFile {
@@ -62,6 +95,7 @@ export type SwarmConfig = {
   maxTokens?: number;
   maxTurns?: number;
   checks: Record<string, string[]>;
+  presets: Record<string, PresetConfig>;
   /** Project-only roles must still count toward their original profile pool. */
   profileLimits?: RoleModels;
 };
@@ -130,7 +164,7 @@ export function roleConfig(models: RoleModels, name: string): RoleConfig {
   return base ? override(base, models[key]) : models[key];
 }
 
-function minCap(a?: number, b?: number): number | undefined {
+export function minCap(a?: number, b?: number): number | undefined {
   return a !== undefined && b !== undefined ? Math.min(a, b) : a ?? b;
 }
 
@@ -175,6 +209,19 @@ function merge(profile: SwarmFile, project: SwarmFile): SwarmConfig {
   if (Object.keys(checks).length > 16) {
     throw new Error("Invalid swarm.json: checks at most 16 checks across profile and project");
   }
+  const presets: Record<string, PresetConfig> = Object.fromEntries(
+    Object.entries({ ...(profile.presets ?? {}), ...(project.presets ?? {}) }).map(([key, value]) => [key, {
+      ...value,
+      ...(value.checks ? { checks: [...value.checks] } : {}),
+      members: value.members.map(member => ({
+        ...member,
+        ...(member.paths ? { paths: [...member.paths] } : {}),
+      })),
+    }]),
+  );
+  if (Object.keys(presets).length > 16) {
+    throw new Error("Invalid swarm.json: presets at most 16 presets across profile and project");
+  }
   const maxTokens = minCap(profile.maxTokens, project.maxTokens);
   const maxTurns = minCap(profile.maxTurns, project.maxTurns);
   const config: SwarmConfig = {
@@ -185,6 +232,7 @@ function merge(profile: SwarmFile, project: SwarmFile): SwarmConfig {
     ...(maxTokens !== undefined ? { maxTokens } : {}),
     ...(maxTurns !== undefined ? { maxTurns } : {}),
     checks,
+    presets,
   };
   if (ceiling !== undefined || requested !== undefined) config.compactionConfigured = true;
   if (roles.size > Object.keys(base).length && Object.values(base).some(role => role.max)) config.profileLimits = base;
@@ -372,6 +420,79 @@ export function configured(roles: RoleModels, name: string, access: AdmissionAcc
 type Existing = { name: string; group?: string; state: string; model: string };
 type Request = { name: string; count?: number; model?: string };
 type Assignment = MemberSettings & { name: string; group?: string };
+
+const reservedMemberNames = ["all", "name", "mention", "username", "worker-name"];
+
+export function effectiveTeamCaps(config: SwarmConfig, presetName?: string): { maxTokens?: number; maxTurns?: number } {
+  const preset = presetName && Object.hasOwn(config.presets, presetName) ? config.presets[presetName] : undefined;
+  return {
+    maxTokens: minCap(config.maxTokens, preset?.maxTokens),
+    maxTurns: minCap(config.maxTurns, preset?.maxTurns),
+  };
+}
+
+export function resolvePreset(config: SwarmConfig, name: string): ResolvedPreset {
+  if (!Object.hasOwn(config.presets, name)) {
+    const available = Object.keys(config.presets);
+    if (available.length) throw new Error(`Unknown preset "${name}". Available presets: ${available.join(", ")}.`);
+    throw new Error(`Unknown preset "${name}". No presets are configured in swarm.json.`);
+  }
+  const preset = config.presets[name];
+  const checks: string[] = [];
+  for (const check of preset.checks ?? []) {
+    if (!Object.hasOwn(config.checks, check)) {
+      throw new Error(`Preset "${name}" references unconfigured check "${check}".`);
+    }
+    if (!checks.includes(check)) checks.push(check);
+  }
+  const maxWorkers = Math.min(config.maxWorkers, preset.maxWorkers ?? config.maxWorkers);
+  const maxTokens = minCap(config.maxTokens, preset.maxTokens);
+  const maxTurns = minCap(config.maxTurns, preset.maxTurns);
+  const used = new Set<string>();
+  let total = 0;
+  const members: PresetMember[] = [];
+  for (const member of preset.members) {
+    if (!workerName.test(member.name) || !worker(member.name) || reservedMemberNames.includes(member.name)) {
+      throw new Error(`Preset "${name}" has invalid or reserved member name "${member.name}".`);
+    }
+    const count = member.count ?? 1;
+    if (used.has(member.name)) {
+      throw new Error(`Preset "${name}" has duplicate or colliding member name "${member.name}".`);
+    }
+    used.add(member.name);
+    if (count > 1) {
+      for (let i = 1; i <= count; i++) {
+        const expanded = `${member.name}-${i}`;
+        if (used.has(expanded)) {
+          throw new Error(`Preset "${name}" has duplicate or colliding member name "${expanded}".`);
+        }
+        used.add(expanded);
+      }
+    }
+    total += count;
+    const role = roleConfig(config.models, member.name);
+    const memberMaxTokens = minCap(role.maxTokens, member.maxTokens);
+    const memberMaxTurns = minCap(role.maxTurns, member.maxTurns);
+    members.push({
+      ...member,
+      ...(member.paths ? { paths: [...member.paths] } : {}),
+      ...(memberMaxTokens !== undefined ? { maxTokens: memberMaxTokens } : {}),
+      ...(memberMaxTurns !== undefined ? { maxTurns: memberMaxTurns } : {}),
+    });
+  }
+  if (total > maxWorkers) {
+    throw new Error(`Preset "${name}" requests ${total} workers, exceeding effective maxWorkers (${maxWorkers}).`);
+  }
+  return {
+    name,
+    ...(preset.description !== undefined ? { description: preset.description } : {}),
+    maxWorkers,
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+    ...(maxTurns !== undefined ? { maxTurns } : {}),
+    checks,
+    members,
+  };
+}
 
 /** Plan the complete batch, including the first monitor, without starting or mutating any member. */
 export function admit(config: SwarmConfig, roster: readonly Existing[], requests: readonly Request[], access: AdmissionAccess): {

@@ -7,7 +7,7 @@ import { codemodeTool } from './codemode.ts';
 import { externalTools } from './external.ts';
 import { Board, formatPost, memberTokens, memberTurns, observer, teamTokens, teamTurns, type BudgetHit, type Member, type Post, type Stage } from './board.ts';
 import { canonical, Claims, type ClaimBlocker } from './claims.ts';
-import { leastUsed, loadConfig, roleConfig } from './config.ts';
+import { effectiveTeamCaps, leastUsed, loadConfig, roleConfig } from './config.ts';
 import { anchorOf, checkpoint, CheckpointReminder, contextTokens, isOverflow, needsCheckpointCompaction, recoverOverflow, thin } from './context.ts';
 import { allowed, openWorker, turnActivity, type Worker } from './host.ts';
 import { t } from './language.ts';
@@ -251,13 +251,14 @@ class Job {
       if (tolerateConfigError) return undefined;
       throw error;
     }
-    if (config.maxTokens !== undefined) {
-      const limit = config.maxTokens + (board.teamBudgetExtension?.tokens ?? 0);
+    const { maxTokens: teamMaxTokens, maxTurns: teamMaxTurns } = effectiveTeamCaps(config, board.preset);
+    if (teamMaxTokens !== undefined) {
+      const limit = teamMaxTokens + (board.teamBudgetExtension?.tokens ?? 0);
       const used = teamTokens(board);
       if (used >= limit) return { scope: 'team', metric: 'tokens', used, limit };
     }
-    if (includeTurns && config.maxTurns !== undefined) {
-      const limit = config.maxTurns + (board.teamBudgetExtension?.turns ?? 0);
+    if (includeTurns && teamMaxTurns !== undefined) {
+      const limit = teamMaxTurns + (board.teamBudgetExtension?.turns ?? 0);
       const used = teamTurns(board);
       if (used >= limit) return { scope: 'team', metric: 'turns', used, limit };
     }

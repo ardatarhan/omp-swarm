@@ -2,12 +2,21 @@ import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { Board, observer, type BoardEvent } from "./board.ts";
 
 const key = "omp-swarm.v1";
+const presetId = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+function validPresetMeta(preset: unknown, requiredChecks: unknown): boolean {
+  if (preset !== undefined && (typeof preset !== "string" || !presetId.test(preset))) return false;
+  if (requiredChecks !== undefined && (!Array.isArray(requiredChecks) || requiredChecks.length > 16 ||
+      !requiredChecks.every(c => typeof c === "string" && presetId.test(c)))) return false;
+  return true;
+}
 
 /** Custom data is untyped on disk. Check the containers and sequence used by the reducer. */
 function replayable(event: BoardEvent, nextPost: number): boolean {
   switch (event.type) {
     case "start":
-      return typeof event.goal === "string" && typeof event.title === "string";
+      return typeof event.goal === "string" && typeof event.title === "string" &&
+        validPresetMeta(event.preset, event.requiredChecks);
     case "title":
       return typeof event.title === "string";
     case "member": {
@@ -54,7 +63,8 @@ function replayable(event: BoardEvent, nextPost: number): boolean {
       return typeof event.narration?.running_summary === "string" && Number.isSafeInteger(event.narration.as_of_seq);
     case "dispatch":
       return (event.state === "warned" || event.state === "pending") &&
-        (event.goal === undefined || typeof event.goal === "string");
+        (event.goal === undefined || typeof event.goal === "string") &&
+        validPresetMeta(event.preset, event.requiredChecks);
     case "complete":
     case "resume":
     case "finish":

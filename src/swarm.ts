@@ -6,7 +6,7 @@ import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { formatPost, memberTokens, memberTurns, observer, teamTokens, teamTurns, type Board, type BoardEvent, type Member, type Narration, type Post, type Stage } from './board.ts';
 import { computeWorkspaceFingerprint, EvidenceError, runCheck as executeCheck, type EvidenceRecord } from './evidence.ts';
 import { canonical } from './claims.ts';
-import { admit, configured, describeLimits, describeRoles, loadConfig, missing, roleConfig, type MemberSettings } from './config.ts';
+import { admit, configured, describeLimits, describeRoles, effectiveTeamCaps, loadConfig, minCap, missing, resolvePreset, roleConfig, type MemberSettings, type PresetMember } from './config.ts';
 import { externalTools } from './external.ts';
 import { requireSwarmHost, restrictedTools, workerSettings } from './host.ts';
 import { restore } from './journal.ts';
@@ -25,6 +25,16 @@ function evidenceErrorText(error: unknown, lang: Language, target: string): stri
     `${target} submodule (gitlink) içeriyor; güvenli parmak izi için desteklenmiyor`, `${target} contains submodules (gitlinks), which fingerprinting intentionally does not guess`);
   if (code === 'large-file') return t(lang, `${target} içindeki büyük dosya sınırı aşıldı${suffix}`, `a file in ${target} exceeds the size limit${suffix}`);
   return t(lang, `${target} parmak izi okunamadı${suffix}`, `could not read the fingerprint of ${target}${suffix}`);
+}
+
+function matchPresetMember(members: readonly PresetMember[], name: string, group?: string): PresetMember | undefined {
+  let best: PresetMember | undefined;
+  for (const pm of members) {
+    const matches = (value: string | undefined) =>
+      value !== undefined && (value === pm.name || value.startsWith(`${pm.name}-`));
+    if ((matches(name) || matches(group)) && (!best || pm.name.length > best.name.length)) best = pm;
+  }
+  return best;
 }
 
 export function canFinish(before: number, now: number, dispatch: Board['dispatch'], busy: number, closed: boolean) {
@@ -199,9 +209,37 @@ export class Swarm {
     // Project-selected skill names, goal text, posts and member reports are untrusted.
     const roles = Object.fromEntries(Object.keys(config.models).map(name => [name, {}]));
     const checkNames = Object.keys(config.checks);
+    let presetLine = '';
+    if (this.board.preset) {
+      const preset = Object.hasOwn(config.presets, this.board.preset) ? config.presets[this.board.preset] : undefined;
+      if (preset) {
+        const roster = preset.members.map(m => {
+          const flags = [
+            ...(m.count && m.count > 1 ? [`count=${m.count}`] : []),
+            ...(m.readOnly ? ['readOnly'] : []),
+            ...(m.workspace ? [`workspace=${m.workspace}`] : []),
+          ];
+          return `${m.name}${flags.length ? ` (${flags.join(', ')})` : ''}`;
+        }).join(', ');
+        const { maxTokens, maxTurns } = effectiveTeamCaps(config, this.board.preset);
+        const limits = [
+          `maxWorkers=${Math.min(config.maxWorkers, preset.maxWorkers ?? config.maxWorkers)}`,
+          ...(maxTokens !== undefined ? [`maxTokens=${maxTokens}`] : []),
+          ...(maxTurns !== undefined ? [`maxTurns=${maxTurns}`] : []),
+        ];
+        presetLine = `Active preset "${this.board.preset}": roster [${roster}]; limits: ${limits.join(', ')}.`;
+      } else {
+        presetLine = `Active preset "${this.board.preset}".`;
+      }
+    }
+    const requiredLine = this.board.requiredChecks?.length
+      ? `Required Swarm-verified checks before finish (must pass via run_check): ${this.board.requiredChecks.join(', ')}.`
+      : '';
     return [bundled('coordinator'), bundled('pane'), describeRoles(roles), describeLimits(config),
       `Maximum live workers: ${config.maxWorkers}.`,
       checkNames.length ? `Configured verified checks (run_check): ${checkNames.join(', ')}.` : '',
+      presetLine,
+      requiredLine,
       this.board.dispatch === 'assigned' ? '' : assigned,
     ].filter(Boolean).join('\n\n');
   }
@@ -235,9 +273,12 @@ export class Swarm {
     return m;
   }
 
-  async start(goal: string): Promise<void> {
+  async start(goal: string, presetName?: string): Promise<void> {
     this.lifetime.signal.throwIfAborted();
     if (!goal.trim()) throw new Error('Provide a swarm goal.');
+    const resolved = presetName !== undefined ? resolvePreset(loadConfig(this.ctx), presetName) : undefined;
+    const preset = resolved?.name;
+    const requiredChecks = resolved?.checks.length ? resolved.checks : undefined;
     const model = this.currentModel();
     this.goalVersion++;
     this.workVersion++;
@@ -251,7 +292,11 @@ export class Swarm {
       }
       const previous = this.board.language;
       this.board.record({ type: 'evidence' });
-      this.board.record({ type: 'dispatch', state: 'pending', goal });
+      this.board.record({
+        type: 'dispatch', state: 'pending', goal,
+        ...(preset !== undefined ? { preset } : {}),
+        ...(requiredChecks !== undefined ? { requiredChecks } : {}),
+      });
       if (this.board.language !== previous) this.pool.refreshLanguage();
       if (this.board.completed) this.board.record({ type: 'resume' });
       const lead = this.member(coordinator);
@@ -260,7 +305,11 @@ export class Swarm {
     } else {
       this.states.clear();
       this.owner = { sessionId: this.sessionId, boardId: crypto.randomUUID() };
-      this.board.record({ type: 'start', id: this.owner.boardId, goal, title: goal.replace(/\s+/g, ' ').slice(0, 52) });
+      this.board.record({
+        type: 'start', id: this.owner.boardId, goal, title: goal.replace(/\s+/g, ' ').slice(0, 52),
+        ...(preset !== undefined ? { preset } : {}),
+        ...(requiredChecks !== undefined ? { requiredChecks } : {}),
+      });
       this.board.update(this.makeMember(coordinator, goal, { model }));
     }
   }
@@ -337,22 +386,21 @@ export class Swarm {
       const base = role.maxTurns ?? (m.budget.metric === 'turns' ? m.budget.limit : m.maxTurns);
       m.maxTurns = Math.max(m.maxTurns, usedTurns) + base;
     }
+    const { maxTokens: teamMaxTokens, maxTurns: teamMaxTurns } = effectiveTeamCaps(config, this.board.preset);
     let teamTokensDelta: number | undefined;
-    if (config.maxTokens !== undefined) {
-      const teamCap = config.maxTokens + (this.board.teamBudgetExtension?.tokens ?? 0);
+    if (teamMaxTokens !== undefined) {
+      const teamCap = teamMaxTokens + (this.board.teamBudgetExtension?.tokens ?? 0);
       const totalTokens = teamTokens(this.board);
       if (totalTokens >= teamCap) {
-        const base = config.maxTokens;
-        teamTokensDelta = Math.min(100_000_000, Math.max(0, totalTokens - teamCap) + base);
+        teamTokensDelta = Math.min(100_000_000, Math.max(0, totalTokens - teamCap) + teamMaxTokens);
       }
     }
     let teamTurnsDelta: number | undefined;
-    if (config.maxTurns !== undefined) {
-      const teamCap = config.maxTurns + (this.board.teamBudgetExtension?.turns ?? 0);
+    if (teamMaxTurns !== undefined) {
+      const teamCap = teamMaxTurns + (this.board.teamBudgetExtension?.turns ?? 0);
       const totalTurns = teamTurns(this.board);
       if (totalTurns >= teamCap) {
-        const base = config.maxTurns;
-        teamTurnsDelta = Math.min(1000, Math.max(0, totalTurns - teamCap) + base);
+        teamTurnsDelta = Math.min(1000, Math.max(0, totalTurns - teamCap) + teamMaxTurns);
       }
     }
     if (teamTokensDelta !== undefined || teamTurnsDelta !== undefined) {
@@ -592,7 +640,13 @@ export class Swarm {
     }
     if (!brief?.trim() || Buffer.byteLength(brief) > 9200) throw new Error('Provide a public brief of 1–9200 bytes.');
     this.board.recipients(brief);
-    const batch = admit(config, this.board.roster, [{ name, count, model }], access);
+    const activePreset = this.board.preset && Object.hasOwn(config.presets, this.board.preset)
+      ? config.presets[this.board.preset]
+      : undefined;
+    const admitConfig = activePreset?.maxWorkers !== undefined
+      ? { ...config, maxWorkers: Math.min(config.maxWorkers, activePreset.maxWorkers) }
+      : config;
+    const batch = admit(admitConfig, this.board.roster, [{ name, count, model }], access);
     const goal = this.goalVersion;
     if (workspace === 'copy') {
       if (!integrator || !await this.writable(this.member(integrator), this.pi.getActiveTools())) {
@@ -606,6 +660,15 @@ export class Swarm {
       m.readOnly = readOnly;
       m.integrator = integrator;
       m.fork = fork;
+      const presetMember = activePreset ? matchPresetMember(activePreset.members, m.name, m.group) : undefined;
+      if (presetMember) {
+        if (presetMember.readOnly) m.readOnly = true;
+        const maxTokens = minCap(m.maxTokens, presetMember.maxTokens);
+        if (maxTokens !== undefined) m.maxTokens = maxTokens;
+        const maxTurns = minCap(m.maxTurns, presetMember.maxTurns);
+        if (maxTurns !== undefined) m.maxTurns = maxTurns;
+        if (presetMember.paths?.length && !m.paths) m.paths = [...presetMember.paths];
+      }
       return m;
     });
     const parent = this.pi.getActiveTools();
@@ -631,8 +694,8 @@ export class Swarm {
           check();
         }
         // Validate all paths before publishing any worker. Pool resolves them again at execution.
-        if (paths && (workspace === 'copy' || m === workers[0])) {
-          for (const path of paths) await canonical(m.cwd, path);
+        if (m.paths && (workspace === 'copy' || m === workers[0])) {
+          for (const path of m.paths) await canonical(m.cwd, path);
         }
       }
       check();
@@ -790,7 +853,8 @@ export class Swarm {
 
   private async checkEvidence(): Promise<string | undefined> {
     const records = this.board.evidence;
-    if (!records.length) return undefined;
+    const required = this.board.requiredChecks ?? [];
+    if (!records.length && !required.length) return undefined;
     const lang = this.board.language;
     let current: string;
     try { current = await computeWorkspaceFingerprint(this.ctx.cwd); }
@@ -813,6 +877,14 @@ export class Swarm {
           `stale evidence: working tree content no longer matches the recorded fingerprint${record.scope === 'copy' ? ' (evidence recorded in the copy does not match the main tree)' : ''}`));
       }
       if (reasons.length) problems.push(`"${record.command}" (${t(lang, 'kaydeden', 'by')} @${record.by}, ${provenance}): ${reasons.join('; ')}`);
+    }
+    for (const checkName of required) {
+      const verified = records.find(record => record.command === `check:${checkName}` && record.source === 'verified');
+      if (!verified) {
+        problems.push(t(lang,
+          `zorunlu doğrulama eksik: "${checkName}" (Swarm doğrulamalı run_check çalıştırılmadı)`,
+          `missing required check: "${checkName}" (no Swarm-verified run_check record)`));
+      }
     }
     if (!problems.length) return undefined;
     const hasReported = records.some(record => record.source !== 'verified');
@@ -850,7 +922,7 @@ export class Swarm {
     }
     const remaining = this.busy().length;
     // Fingerprint check awaits; the seq and workVersion checks below still guard concurrent board changes.
-    if (this.board.evidence.length) {
+    if (this.board.evidence.length || this.board.requiredChecks?.length) {
       const evidenceIssue = await this.checkEvidence();
       if (evidenceIssue) throw new Error(evidenceIssue);
     }

@@ -6,8 +6,8 @@ import { __saveDirsForTests, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { showConfig } from "../src/config-ui.ts";
 import {
-  admit, configured, describeLimits, describeRoles, leastUsed, limitReached, loadConfig, mergeConfig,
-  missing, narrow, roleConfig, type RoleModels,
+  admit, configured, describeLimits, describeRoles, effectiveTeamCaps, leastUsed, limitReached, loadConfig, mergeConfig,
+  missing, narrow, resolvePreset, roleConfig, type RoleModels,
 } from "../src/config.ts";
 
 const access = { defaultModel: "p/session", models: ["p/session", "p/a", "p/b", "q/x"], skills: ["svelte"] };
@@ -352,4 +352,99 @@ test("maxTokens and maxTurns validate bounds, inherit within a file, strictly na
   await showConfig(ctx, { config: merged, language: "en", path: "profile", projectPath: "project" }, "en");
   expect(output).toContain("maxTokens: 50000");
   expect(output).toContain("maxTurns: 12");
+});
+
+test("presets validate schema, reject untrusted projects, fail closed in resolvePreset, narrow caps, and render in showConfig", async () => {
+  expect(mergeConfig().presets).toEqual({});
+
+  for (const bad of [
+    { presets: { BadName: { members: [{ name: "dev" }] } } },
+    { presets: { _lead: { members: [{ name: "dev" }] } } },
+    { presets: { empty: { members: [] } } },
+    { presets: { wide: { members: Array.from({ length: 13 }, (_, i) => ({ name: `w${i}` })) } } },
+    { presets: { badBrief: { members: [{ name: "dev", brief: "a".repeat(501) }] } } },
+    { presets: { badDesc: { description: "a".repeat(161), members: [{ name: "dev" }] } } },
+    { presets: { badWs: { members: [{ name: "dev", workspace: "branch" }] } } },
+    { presets: { extraKey: { nope: true, members: [{ name: "dev" }] } } },
+    { presets: Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`p${i}`, { members: [{ name: "dev" }] }])) },
+  ]) {
+    expect(() => mergeConfig(bad)).toThrow(/swarm\.json/);
+  }
+
+  // Combined profile + project presets exceeding 16 fail closed.
+  const ten = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`a${i}`, { members: [{ name: "dev" }] }]));
+  const seven = Object.fromEntries(Array.from({ length: 7 }, (_, i) => [`b${i}`, { members: [{ name: "dev" }] }]));
+  expect(() => mergeConfig({ presets: ten }, { presets: seven })).toThrow(/16/);
+
+  // Untrusted project cannot define or override presets.
+  const restore = __saveDirsForTests();
+  const root = mkdtempSync(join(tmpdir(), "omp-swarm-presets-"));
+  try {
+    setAgentDir(root);
+    const cwd = join(root, "project");
+    mkdirSync(join(cwd, ".omp"), { recursive: true });
+    writeFileSync(join(root, "swarm.json"), JSON.stringify({
+      checks: { unit: ["bun", "test"] },
+      presets: { safe: { members: [{ name: "reviewer", readOnly: true }] } },
+    }));
+    writeFileSync(join(cwd, ".omp", "swarm.json"), JSON.stringify({
+      presets: { safe: { members: [{ name: "dev" }] }, local: { members: [{ name: "dev" }] } },
+    }));
+    expect(Object.keys(loadConfig({ cwd, isProjectTrusted: () => false }).presets)).toEqual(["safe"]);
+    expect(loadConfig({ cwd, isProjectTrusted: () => false }).presets.safe.members[0].readOnly).toBe(true);
+    expect(Object.keys(loadConfig({ cwd, isProjectTrusted: () => true }).presets)).toEqual(["safe", "local"]);
+  } finally {
+    restore();
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  const cfg = mergeConfig({
+    maxWorkers: 4,
+    maxTokens: 50_000,
+    maxTurns: 20,
+    checks: { unit: ["bun", "test"], lint: ["bun", "run", "lint"] },
+    models: { dev: { maxTokens: 12_000, maxTurns: 6 } },
+    presets: {
+      ship: {
+        description: "Build and verify",
+        maxWorkers: 6,
+        maxTokens: 30_000,
+        maxTurns: 25,
+        checks: ["unit", "lint", "unit"],
+        members: [
+          { name: "dev", count: 2, maxTokens: 20_000, maxTurns: 4, paths: ["src"] },
+          { name: "reviewer", readOnly: true },
+        ],
+      },
+      missingcheck: { checks: ["nope"], members: [{ name: "dev" }] },
+      reserved: { members: [{ name: "monitor" }] },
+      reserved2: { members: [{ name: "all" }] },
+      dup: { members: [{ name: "dev", count: 2 }, { name: "dev-1" }] },
+      toomany: { members: [{ name: "dev", count: 5 }] },
+    },
+  });
+
+  const resolved = resolvePreset(cfg, "ship");
+  expect(resolved.name).toBe("ship");
+  expect(resolved.maxWorkers).toBe(4); // narrowed against config.maxWorkers
+  expect(resolved.maxTokens).toBe(30_000); // narrowed min(50000, 30000)
+  expect(resolved.maxTurns).toBe(20); // narrowed min(20, 25)
+  expect(resolved.checks).toEqual(["unit", "lint"]); // deduplicated preserving order
+  expect(resolved.members[0]).toMatchObject({ name: "dev", count: 2, maxTokens: 12_000, maxTurns: 4, paths: ["src"] });
+  expect(effectiveTeamCaps(cfg, "ship")).toEqual({ maxTokens: 30_000, maxTurns: 20 });
+
+  expect(() => resolvePreset(cfg, "unknown")).toThrow(/Available presets:.*ship/);
+  expect(() => resolvePreset(mergeConfig(), "unknown")).toThrow(/No presets are configured/);
+  expect(() => resolvePreset(cfg, "missingcheck")).toThrow(/unconfigured check "nope"/);
+  expect(() => resolvePreset(cfg, "reserved")).toThrow(/invalid or reserved member name "monitor"/);
+  expect(() => resolvePreset(cfg, "reserved2")).toThrow(/invalid or reserved member name "all"/);
+  expect(() => resolvePreset(cfg, "dup")).toThrow(/duplicate or colliding member name "dev-1"/);
+  expect(() => resolvePreset(cfg, "toomany")).toThrow(/exceeding effective maxWorkers/);
+
+  let output = "";
+  const ctx = { mode: "print", ui: { notify(text: string) { output = text; } } } as unknown as ExtensionContext;
+  await showConfig(ctx, { config: cfg, language: "en", path: "profile", projectPath: "project" }, "en");
+  expect(output).toMatch(/Team presets \(presets\)/);
+  expect(output).toContain("ship · dev×2, reviewer [ro]");
+  expect(output).toContain("checks: unit, lint, unit");
 });

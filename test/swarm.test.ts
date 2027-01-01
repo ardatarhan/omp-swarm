@@ -1342,3 +1342,161 @@ test('Swarm.resumeBudget, /swarm resume, post warnings, and journal replay handl
   await swarm.start('Next goal');
   expect(board.teamBudgetExtension).toBeUndefined();
 });
+
+test('presets fail closed on start, enforce readOnly/caps/paths/maxWorkers on add, gate finish on Swarm-verified requiredChecks, and survive replay', async () => {
+  const f = await evidenceFixture();
+  const { swarm, board, branch, cwd, finish, park } = f;
+  writeFileSync(join(cwd, '.omp', 'swarm.json'), JSON.stringify({
+    maxWorkers: 6,
+    checks: {
+      unit: [process.execPath, '-e', 'console.log("unit-ok")'],
+      lint: [process.execPath, '-e', 'console.log("lint-ok")'],
+    },
+    presets: {
+      secure: {
+        description: 'UNTRUSTED-PROSE-NEVER-IN-SYSTEM-PROMPT',
+        maxWorkers: 3,
+        maxTokens: 2000,
+        maxTurns: 3,
+        checks: ['unit', 'lint'],
+        members: [
+          { name: 'coder', count: 2, maxTokens: 1500, maxTurns: 2, paths: ['src'], brief: 'UNTRUSTED-MEMBER-BRIEF' },
+          { name: 'auditor', readOnly: true, brief: 'UNTRUSTED-AUDIT-BRIEF' },
+        ],
+      },
+      broken: { checks: ['missing'], members: [{ name: 'coder' }] },
+    },
+  }));
+
+  // Unknown or invalid preset fails closed BEFORE mutating board state.
+  const versionBefore = (swarm as unknown as { goalVersion: number }).goalVersion;
+  await expect(swarm.start('Try invalid', 'nope')).rejects.toThrow(/Unknown preset "nope"/);
+  await expect(swarm.start('Try broken', 'broken')).rejects.toThrow(/unconfigured check "missing"/);
+  expect((swarm as unknown as { goalVersion: number }).goalVersion).toBe(versionBefore);
+  expect(board.preset).toBeUndefined();
+
+  // Valid preset records preset & requiredChecks on dispatch: pending (and clears old evidence).
+  // Kill existing 'dev' first so preset maxWorkers: 2 has room.
+  await swarm.manage({ action: 'kill', name: 'dev' });
+  await swarm.start('Ship feature', 'secure');
+  expect(board.preset).toBe('secure');
+  expect(board.requiredChecks).toEqual(['unit', 'lint']);
+
+  // coordinatorPrompt includes schema-validated preset roster & required checks, NEVER prose descriptions/briefs.
+  const prompt = swarm.coordinatorPrompt();
+  expect(prompt).toContain('Active preset "secure"');
+  expect(prompt).toContain('coder (count=2)');
+  expect(prompt).toContain('auditor (readOnly)');
+  expect(prompt).toContain('Required Swarm-verified checks before finish (must pass via run_check): unit, lint.');
+  expect(prompt).not.toContain('UNTRUSTED-PROSE-NEVER-IN-SYSTEM-PROMPT');
+  expect(prompt).not.toContain('UNTRUSTED-MEMBER-BRIEF');
+  expect(prompt).not.toContain('UNTRUSTED-AUDIT-BRIEF');
+
+  // Adding a preset member enforces readOnly (even if caller passes readOnly: false), tightens caps, and defaults paths.
+  await swarm.manage({ action: 'add', name: 'auditor', brief: 'Inspect repo', readOnly: false });
+  park('auditor');
+  expect(board.members.get('auditor')?.readOnly).toBe(true);
+
+  // Single-shard name matching a sharded preset member ('coder' count 2 -> 'coder-1') also inherits caps and default paths.
+  await swarm.manage({ action: 'add', name: 'coder-1', brief: 'Implement' });
+  park('coder-1');
+  const coder1 = board.members.get('coder-1')!;
+  expect(coder1.maxTokens).toBe(1500);
+  expect(coder1.maxTurns).toBe(2);
+  expect(coder1.paths).toEqual(['src']);
+
+  // Preset maxWorkers: 3 allows coder-2 (3rd worker) and blocks adding a 4th live worker even though config.maxWorkers is 6.
+  await swarm.manage({ action: 'add', name: 'coder-2', brief: 'Second shard' });
+  park('coder-2');
+  await expect(swarm.manage({ action: 'add', name: 'extra', brief: 'Overflow' })).rejects.toThrow(/Maximum 3 live workers/);
+
+  // finish() rejects even when board.evidence is empty because requiredChecks ('unit', 'lint') are missing.
+  expect(board.evidence).toEqual([]);
+  await expect(finish()).rejects.toThrow(/unit.*lint/s);
+  await expect(finish()).rejects.toThrow(/run_check/);
+
+  // Worker-reported evidence does NOT satisfy requiredChecks.
+  await swarm.recordEvidence('coder-1', { command: 'bun test', exitCode: 0 });
+  await expect(finish()).rejects.toThrow(/unit/);
+
+  // Running only 'unit' still rejects for missing 'lint'.
+  await swarm.runCheck('coder-1', 'unit');
+  const partialErr = await finish().then(() => undefined, e => e as Error);
+  expect(partialErr).toBeInstanceOf(Error);
+  expect(partialErr!.message).toContain('lint');
+  expect(partialErr!.message).not.toContain('"unit"');
+
+  // Running both 'unit' and 'lint' via run_check satisfies finish().
+  await swarm.runCheck('coder-1', 'lint');
+  await finish();
+  expect(board.completed).toBe(true);
+
+  // Preset team budget extension via resumeBudget extends preset-only team cap (2000 tokens).
+  coder1.tokens = { 'fixture/one': 2100 };
+  coder1.state = 'paused';
+  coder1.budget = { scope: 'team', metric: 'tokens', used: 2100, limit: 2000 };
+  board.update(coder1);
+  const resumeSpy = spyOn(swarm['pool'], 'resumeBudget').mockImplementation(() => {});
+  try {
+    expect(swarm.resumeBudget(coder1, 'go')).toBe(true);
+    expect(board.teamBudgetExtension).toEqual({ tokens: 2100 });
+  } finally {
+    resumeSpy.mockRestore();
+  }
+
+  // Journal replay preserves preset & requiredChecks, and rejects malformed preset/requiredChecks events.
+  const replayed = restore(swarm.pi, swarm.ctx);
+  expect(replayed.preset).toBe('secure');
+  expect(replayed.requiredChecks).toEqual(['unit', 'lint']);
+  branch.push(
+    { type: 'custom', customType: 'omp-swarm.v1', data: { type: 'dispatch', state: 'pending', goal: 'bad', preset: 'BAD_NAME' } as unknown as BoardEvent },
+    { type: 'custom', customType: 'omp-swarm.v1', data: { type: 'dispatch', state: 'pending', goal: 'bad2', requiredChecks: ['BAD'] } as unknown as BoardEvent },
+  );
+  const replayedAfterBad = restore(swarm.pi, swarm.ctx);
+  expect(replayedAfterBad.preset).toBe('secure');
+  expect(replayedAfterBad.requiredChecks).toEqual(['unit', 'lint']);
+
+  // Starting a new goal without a preset clears preset and requiredChecks cleanly.
+  await swarm.start('No preset goal');
+  expect(board.preset).toBeUndefined();
+  expect(board.requiredChecks).toBeUndefined();
+
+  // Hyphen-prefix matching prevents escaping preset constraints via suffixed names (picking longest prefix),
+  // while leaving unrelated names unaffected.
+  writeFileSync(join(cwd, '.omp', 'swarm.json'), JSON.stringify({
+    maxWorkers: 8,
+    presets: {
+      review: {
+        maxWorkers: 8,
+        members: [
+          { name: 'reviewer', readOnly: true, maxTokens: 4000, maxTurns: 3 },
+          { name: 'reviewer-sec', readOnly: true, maxTokens: 2000, maxTurns: 1 },
+        ],
+      },
+    },
+  }));
+  await swarm.manage({ action: 'kill', name: 'auditor' });
+  await swarm.manage({ action: 'kill', name: 'coder-1' });
+  await swarm.manage({ action: 'kill', name: 'coder-2' });
+  await swarm.start('Audit code', 'review');
+
+  await swarm.manage({ action: 'add', name: 'reviewer-extra', brief: 'Inspect extra', readOnly: false });
+  park('reviewer-extra');
+  expect(board.members.get('reviewer-extra')).toMatchObject({ readOnly: true, maxTokens: 4000, maxTurns: 3 });
+
+  await swarm.manage({ action: 'add', name: 'reviewer-sec-1', brief: 'Security audit', readOnly: false });
+  park('reviewer-sec-1');
+  expect(board.members.get('reviewer-sec-1')).toMatchObject({ readOnly: true, maxTokens: 2000, maxTurns: 1 });
+
+  await swarm.manage({ action: 'add', name: 'reviewer', count: 3, brief: 'Batch review', readOnly: false });
+  for (const shard of ['reviewer-1', 'reviewer-2', 'reviewer-3']) {
+    park(shard);
+    expect(board.members.get(shard)).toMatchObject({ readOnly: true, maxTokens: 4000, maxTurns: 3 });
+  }
+
+  // Unrelated worker name is not forced readOnly or given reviewer's caps.
+  await swarm.manage({ action: 'add', name: 'helper', brief: 'Write fix', readOnly: false });
+  park('helper');
+  expect(board.members.get('helper')?.readOnly).toBe(false);
+  expect(board.members.get('helper')?.maxTokens).toBeUndefined();
+});

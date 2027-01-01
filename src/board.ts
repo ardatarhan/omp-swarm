@@ -71,7 +71,7 @@ export type SwarmPlan = {
 };
 export type Narration = { running_summary: string; as_of_seq: number };
 export type BoardEvent =
-  | { type: "start"; goal: string; title: string; id?: string }
+  | { type: "start"; goal: string; title: string; id?: string; preset?: string; requiredChecks?: string[] }
   | { type: "plan"; plan: SwarmPlan }
   | { type: "narration"; narration: Narration }
   | { type: "member"; member: Member }
@@ -79,7 +79,7 @@ export type BoardEvent =
   | { type: "history"; name: string; messages: AgentMessage[] }
   | { type: "compact"; name: string; compaction: Compaction }
   | { type: "title"; title: string }
-  | { type: "dispatch"; state: "pending" | "warned"; goal?: string }
+  | { type: "dispatch"; state: "pending" | "warned"; goal?: string; preset?: string; requiredChecks?: string[] }
   | { type: "evidence"; evidence?: EvidenceRecord }
   | { type: "budget"; tokens?: number; turns?: number }
   | { type: "complete" | "resume" | "finish" };
@@ -157,6 +157,8 @@ export class Board {
   get language() { return resolveLanguage(this.languageMode, this.goal); }
   taskAfter = 0;
   evidence: EvidenceRecord[] = [];
+  preset?: string;
+  requiredChecks?: string[];
   teamBudgetExtension?: { tokens?: number; turns?: number };
   /** Posts each member has read from the board since its last delivery. */
   shown = new Map<string, Set<number>>();
@@ -196,6 +198,8 @@ export class Board {
         this.members.clear();
         this.posts = [];
         this.evidence = [];
+        this.preset = event.preset;
+        this.requiredChecks = event.requiredChecks?.length ? [...event.requiredChecks] : undefined;
         this.teamBudgetExtension = undefined;
         this.shown.clear();
         this.history.clear();
@@ -215,6 +219,8 @@ export class Board {
         if (event.state === "pending") {
           this.taskAfter = this.posts.length;
           this.plan = this.narration = undefined;
+          this.preset = event.preset;
+          this.requiredChecks = event.requiredChecks?.length ? [...event.requiredChecks] : undefined;
           this.teamBudgetExtension = undefined;
           if (event.goal) {
             this.goal = event.goal;
