@@ -267,7 +267,7 @@ test('doctor, export and --preset parse cleanly, reject invalid arguments withou
   expect(parse('export md')).toEqual({ action: 'export', format: 'md' });
   expect(parse('export JSON')).toEqual({ action: 'export', format: 'json' });
   expect(parse('export yaml')).toEqual({ action: 'export', format: 'md', invalid: 'yaml' });
-  expect(parse('export md extra')).toEqual({ action: 'export', format: 'md', invalid: 'md extra' });
+  expect(parse('export user data to CSV')).toEqual({ action: 'start', goal: 'export user data to CSV' });
   expect(parse('exporting CSV files')).toEqual({ action: 'start', goal: 'exporting CSV files' });
 
   expect(parse('--preset ship Build  the API')).toEqual({ action: 'start', preset: 'ship', goal: 'Build  the API' });

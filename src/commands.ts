@@ -234,12 +234,13 @@ export function parse(input: string): Request {
   if (!goal) return { action: 'prompt' };
   const command = goal.replace(/\s+/g, ' ');
   if (/^doctor$/i.test(command)) return { action: 'doctor' };
-  if (/^export$/i.test(command)) return { action: 'export', format: 'md' };
-  if (/^export\s+/i.test(command)) {
-    const rest = command.slice(7).trim();
-    const lower = rest.toLowerCase();
+  const exp = /^export(?:\s+(\S+))?$/i.exec(command);
+  if (exp) {
+    const arg = exp[1];
+    if (!arg) return { action: 'export', format: 'md' };
+    const lower = arg.toLowerCase();
     if (lower === 'md' || lower === 'json') return { action: 'export', format: lower };
-    return { action: 'export', format: 'md', invalid: rest };
+    return { action: 'export', format: 'md', invalid: arg };
   }
   if (/^--preset(?:$|[\s=])/i.test(goal)) {
     const eq = /^--preset=([^\s]*)(?:\s+([\s\S]*))?$/i.exec(goal);
