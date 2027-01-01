@@ -250,12 +250,16 @@ export function buildReport(board: Board, options: BuildReportOptions = {}): Swa
   };
 }
 
+function mdText(text: string): string {
+  return text.replace(/</g, '&lt;');
+}
+
 function mdCell(text: string): string {
-  return text.replace(/\r?\n/g, ' ').replace(/\|/g, '\\|');
+  return mdText(text).replace(/\r?\n/g, ' ').replace(/\|/g, '\\|');
 }
 
 function mdCode(text: string, inTable = false): string {
-  const safe = inTable ? mdCell(text) : text.replace(/\r?\n/g, ' ');
+  const safe = inTable ? text.replace(/\r?\n/g, ' ').replace(/\|/g, '\\|') : text.replace(/\r?\n/g, ' ');
   let longest = 0;
   for (const run of safe.matchAll(/`+/g)) longest = Math.max(longest, run[0].length);
   const fence = '`'.repeat(longest + 1);
@@ -273,15 +277,15 @@ export function formatMarkdown(report: SwarmReport): string {
       ? t(lang, 'Durduruldu', 'Stopped')
       : t(lang, 'Etkin', 'Active');
   const lines: string[] = [
-    `# ${report.goal.title || 'Swarm'}`,
+    `# ${mdText(report.goal.title || 'Swarm')}`,
     '',
     `> **${t(lang, 'Durum', 'Status')}:** ${statusLabel} · **${t(lang, 'Oluşturulma', 'Generated')}:** ${report.generatedAt}`,
   ];
   if (report.goal.line && report.goal.line !== report.goal.title) {
-    lines.push('', report.goal.line);
+    lines.push('', mdText(report.goal.line));
   }
 
-  lines.push('', `## ${t(lang, 'Özet', 'Summary')}`, '', report.summary || t(lang, 'Özet yok.', 'No summary yet.'));
+  lines.push('', `## ${t(lang, 'Özet', 'Summary')}`, '', report.summary ? mdText(report.summary) : t(lang, 'Özet yok.', 'No summary yet.'));
 
   lines.push('', `## ${t(lang, 'Plan ve İş Akışları', 'Plan & Workstreams')}`, '');
   if (!report.workstreams.length) {
@@ -290,19 +294,19 @@ export function formatMarkdown(report: SwarmReport): string {
     const byId = new Map(report.workstreams.map(w => [w.id, w]));
     if (report.threads.length > 1) {
       for (const thread of report.threads) {
-        lines.push(`### ${thread.title} (${thread.now})`, '');
+        lines.push(`### ${mdText(thread.title)} (${mdText(thread.now)})`, '');
         for (const wsId of thread.workstreams) {
           const w = byId.get(wsId);
           if (!w) continue;
-          const owners = w.owners.map(o => `@${o}`).join(', ');
-          lines.push(`- **${w.title}** (${owners}) — \`${w.state}\`${w.stale ? ` (${t(lang, 'güncel değil', 'stale')})` : ''}${w.note ? `: ${w.note}` : ''}`);
+          const owners = w.owners.map(o => `@${mdText(o)}`).join(', ');
+          lines.push(`- **${mdText(w.title)}** (${owners}) — \`${w.state}\`${w.stale ? ` (${t(lang, 'güncel değil', 'stale')})` : ''}${w.note ? `: ${mdText(w.note)}` : ''}`);
         }
         lines.push('');
       }
     } else {
       for (const w of report.workstreams) {
-        const owners = w.owners.map(o => `@${o}`).join(', ');
-        lines.push(`- **${w.title}** (${owners}) — \`${w.state}\`${w.stale ? ` (${t(lang, 'güncel değil', 'stale')})` : ''}${w.note ? `: ${w.note}` : ''}`);
+        const owners = w.owners.map(o => `@${mdText(o)}`).join(', ');
+        lines.push(`- **${mdText(w.title)}** (${owners}) — \`${w.state}\`${w.stale ? ` (${t(lang, 'güncel değil', 'stale')})` : ''}${w.note ? `: ${mdText(w.note)}` : ''}`);
       }
     }
   }
@@ -359,13 +363,13 @@ export function formatMarkdown(report: SwarmReport): string {
     }
     lines.push(`| **${t(lang, 'Toplam', 'Total')}** | — | **${report.usage.totals.tokens}** | **${report.usage.totals.turns}** | — |`);
   }
-  lines.push('', `_${report.usage.note}_`);
+  lines.push('', `_${mdText(report.usage.note)}_`);
 
   if (report.blockers.length) {
     lines.push('', `## ${t(lang, 'Engeller ve Dikkat Gerektirenler', 'Blockers & Attention')}`, '');
     for (const b of report.blockers) {
       const seq = b.seq !== undefined ? ` (#${b.seq})` : '';
-      lines.push(`- **@${b.member}** [${b.kind}/${b.severity}]${seq}: ${b.why}`);
+      lines.push(`- **@${mdText(b.member)}** [${b.kind}/${b.severity}]${seq}: ${mdText(b.why)}`);
     }
   }
 

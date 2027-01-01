@@ -168,6 +168,13 @@ test('formatMarkdown escapes GFM table pipes/backticks and localizes in TR and E
   expect(enMd).toContain('`` bun test \\| grep `foo` ``');
   expect(enMd).toContain('Private (@name) turns are excluded');
 
+  // Raw HTML tags in prose are escaped as &lt; so non-GitHub renderers cannot interpret them.
+  const htmlBoard = sampleBoard('en');
+  htmlBoard.post('coordinator', 'Done <img onerror=alert(1)> safely.', 'done', 'final');
+  const htmlMd = formatMarkdown(buildReport(htmlBoard));
+  expect(htmlMd).toContain('&lt;img onerror=alert(1)>');
+  expect(htmlMd).not.toContain('<img');
+
   // Relative evidence paths stay intact while any imported absolute path or secret is redacted.
   const b2 = sampleBoard('en');
   b2.record({

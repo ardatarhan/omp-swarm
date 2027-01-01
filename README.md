@@ -124,11 +124,14 @@ Run `/swarm web` to open a read-only view on your machine. Jump from a blocker t
 | --- | --- |
 | `/swarm` | Prepare the input line without starting workers. |
 | `/swarm <goal>` | Start a team or give the current team another task. |
+| `/swarm --preset <name> <goal>` | Start a task with a configured team preset (roster constraints, narrowed caps, and mandatory Swarm-verified checks). |
 | `/swarm board` | Open the current or last stopped team's board. |
 | `/swarm agents` | Inspect agents without changing OMP's built-in `/agents`. |
 | `@name <message>` | Send a private follow-up to an existing agent. |
 | `/swarm diff [name]` | Review the current Git working tree, even without a team, or pass a worker name to inspect an isolated working copy with a read-only `git merge-tree` conflict preview. |
+| `/swarm export [md\|json]` | Export a sanitized PR-ready Markdown or JSON report for the current or last saved team (saved privately alongside the overview; no model requests). |
 | `/swarm resume [name]` | List interrupted or budget-paused workers (or confirm a named one) and start one confirmed follow-up turn (granting extra budget for budget-paused workers). Nothing starts without confirmation in the UI. |
+| `/swarm doctor` | Run read-only diagnostics for OMP version, host capabilities, `swarm.json`, check binaries, Git, and models (works even on a broken config; no model requests). |
 | `/swarm web` | Open the local dashboard. |
 | `/swarm web stop` | Close the dashboard only. |
 | `/swarm stop` | Stop the team and dashboard. Keep history and file changes. |
@@ -192,6 +195,7 @@ A trusted project's `.omp/swarm.json` can narrow the profile's limits and permis
 - **Models:** Set `model` to an available `provider/id` or an ordered list of fallbacks. Without a selection, workers use the coordinator's model. `spread: true` distributes work across available providers and models in that list. A replacement list needs its own `spread` setting.
 - **Limits:** `maxWorkers` and each role's `max` accept integers from 1 to 12. Waiting and paused workers count. Retired workers and observers do not. Omitting `maxWorkers` from a custom profile leaves the hard ceiling of 12. Optional `maxTokens` (`1000`–`100_000_000`) and `maxTurns` (`1`–`1000`) can be set at the root (team-wide) and per role; trusted projects can tighten or add caps but never loosen a profile cap, observers are exempt, and private turns are excluded.
 - **Verified checks:** Define up to 16 named argv presets under `checks` in the profile or trusted `.omp/swarm.json` (e.g. `"checks": { "unit": ["bun", "test"] }`). Workers can execute configured presets directly via `run_check` (`shell: false`) to record Swarm-verified evidence. Untrusted projects cannot define or override `checks`.
+- **Team presets:** Define up to 16 named templates under `presets` in the profile or trusted `.omp/swarm.json` (ignored in untrusted projects) with `members` (`name`, optional `count`, `readOnly`, `paths`, `workspace`, `maxTokens`, `maxTurns`, `brief`), optional `maxWorkers`/`maxTokens`/`maxTurns`, and required `checks`. Start with `/swarm --preset <name> <goal>`: Swarm resolves the preset fail-closed before dispatch, narrows `maxWorkers` and role/team budget caps, enforces `readOnly` and default `paths` on matching workers (including hyphen-prefix variants), and blocks `finish` until every required check has a current, passing **Swarm-verified** `run_check` record.
 - **Capabilities:** A role can set `thinking`, `tools`, `skills`, and `codemode`. Projects cannot widen profile allowlists. Observers do not receive worker tools.
 - **Compaction:** With `omp-swarm`, set `compaction.model` to a `provider/id` or ordered array of available IDs. Summaries try distinct eligible models in order, then the current worker, without switching its chat model. `[]` means worker only. Omit the field for OMP defaults. A successful checkpoint with more than **200,000 retained tokens** after pruning requests compaction after the tool batch. A parked worker stays parked. Raw local history is preserved.
 
@@ -250,7 +254,7 @@ Name the worker that needs a copy and the worker responsible for integration. Sw
 
 - **Local history:** Private messages can remain in agent history. They are not encrypted separately and may be included if you explicitly copy an agent's history.
 - **Shared feed:** The dashboard excludes private messages, raw errors, and tool transcripts. Keep credentials out of public posts. The server listens on `127.0.0.1` on a random port. Local applications with the private URL can read it.
-- **Exports:** Each saved team has separate `plan.json` and `view.json` files. Only validated PNG, JPEG, or WebP images inside that team's output directory can be shared, up to 8 MiB each and the 24 most recent distinct images.
+- **Exports:** Each saved team has separate `plan.json` and `view.json` files, plus `report.md` / `report.json` (`0o600`) when exported via `/swarm export [md|json]`. Reports follow the same sanitization boundary as the dashboard and exclude private turns, raw errors, tool transcripts, and absolute paths. Only validated PNG, JPEG, or WebP images inside that team's output directory can be shared, up to 8 MiB each and the 24 most recent distinct images.
 
 ## License
 
