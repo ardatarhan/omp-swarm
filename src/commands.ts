@@ -209,22 +209,51 @@ export function applyMentionToken(
   return { lines: next, cursorLine, cursorCol: prefixStart + replacement.length };
 }
 
-const actions = ['board', 'agents', 'diff', 'resume', 'web', 'web stop', 'stop'] as const;
-const choices = [...actions, 'config', 'config edit', 'config reset', ...languageModes.map(mode => `lang ${mode}`)];
+const actions = ['board', 'agents', 'diff', 'resume', 'export', 'doctor', 'web', 'web stop', 'stop'] as const;
+const choices = [
+  ...actions, 'export md', 'export json', 'config', 'config edit', 'config reset',
+  ...languageModes.map(mode => `lang ${mode}`),
+];
 export type ResumeRequest = { action: 'resume'; name: string | undefined };
 export type DiffRequest = { action: 'diff'; name: string | undefined };
-type GeneralAction = Exclude<typeof actions[number], 'resume' | 'diff'>;
+export type DoctorRequest = { action: 'doctor' };
+export type ExportRequest = { action: 'export'; format: 'md' | 'json'; invalid?: string };
+export type StartRequest = { action: 'start'; goal: string; preset?: string; invalid?: string };
+type GeneralAction = Exclude<typeof actions[number], 'resume' | 'diff' | 'export' | 'doctor'>;
 type Request =
   | { action: GeneralAction | 'prompt' }
-  | { action: 'start'; goal: string }
+  | StartRequest
   | ResumeRequest
   | DiffRequest
+  | DoctorRequest
+  | ExportRequest
   | { action: 'lang' | 'config'; value: string };
 
 export function parse(input: string): Request {
   const goal = input.trim();
   if (!goal) return { action: 'prompt' };
   const command = goal.replace(/\s+/g, ' ');
+  if (/^doctor$/i.test(command)) return { action: 'doctor' };
+  if (/^export$/i.test(command)) return { action: 'export', format: 'md' };
+  if (/^export\s+/i.test(command)) {
+    const rest = command.slice(7).trim();
+    const lower = rest.toLowerCase();
+    if (lower === 'md' || lower === 'json') return { action: 'export', format: lower };
+    return { action: 'export', format: 'md', invalid: rest };
+  }
+  if (/^--preset(?:$|[\s=])/i.test(goal)) {
+    const eq = /^--preset=([^\s]*)(?:\s+([\s\S]*))?$/i.exec(goal);
+    const sp = eq ? null : /^--preset(?:\s+([^\s]+))?(?:\s+([\s\S]*))?$/i.exec(goal);
+    const rawName = (eq ? eq[1] : sp?.[1])?.trim() ?? '';
+    const rawGoal = (eq ? eq[2] : sp?.[2])?.trim() ?? '';
+    if (!rawName || !/^[a-z0-9][a-z0-9_-]{0,31}$/i.test(rawName)) {
+      return { action: 'start', goal: '', invalid: rawName || '--preset' };
+    }
+    if (!rawGoal) {
+      return { action: 'start', goal: '', preset: rawName.toLowerCase(), invalid: 'missing-goal' };
+    }
+    return { action: 'start', preset: rawName.toLowerCase(), goal: rawGoal };
+  }
   const diff = /^diff(?:\s+@?([a-z][\w-]*))?$/i.exec(command);
   if (diff) {
     const found: DiffRequest = { action: 'diff', name: diff[1]?.toLowerCase() };

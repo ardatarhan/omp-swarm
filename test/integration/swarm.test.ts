@@ -55,6 +55,40 @@ test('changing language without a team never sends a prompt, including invalid i
   expect(cli.requests).toEqual([]);
 }, 20000);
 
+test('doctor (even on broken swarm.json), export, and invalid --preset never dispatch a model request', async () => {
+  await using cli = await launchOmp(['.'], () => ({ text: 'Unexpected model call' }));
+  await cli.screen(/fixture-parent/);
+  const file = join(cli.agent, 'swarm.json');
+
+  // Invalid export and malformed --preset show usage warnings without calling any model.
+  cli.send('/swarm export yaml\r');
+  await cli.screen(/Usage: \/swarm export \[md\|json\]/);
+  cli.send('/swarm export\r');
+  await cli.screen(/No saved team/);
+  cli.send('/swarm --preset ship\r');
+  await cli.screen(/Usage: \/swarm --preset <name> <goal>/);
+
+  // Unknown preset and preset with unconfigured check both fail closed before dispatch.
+  writeFileSync(file, JSON.stringify({
+    language: 'en',
+    presets: { broken: { checks: ['missing'], members: [{ name: 'dev' }] } },
+  }));
+  cli.send('/swarm --preset nope Build feature\r');
+  await cli.screen(/Unknown preset "nope"/);
+  cli.send('/swarm --preset broken Build feature\r');
+  await cli.screen(/unconfigured check "missing"/);
+
+  // Even when swarm.json is completely malformed, /swarm doctor still runs all diagnostics with zero model calls.
+  writeFileSync(file, '{malformed-json');
+  cli.send('/swarm doctor\r');
+  await cli.screen(/Swarm Doctor/);
+  await cli.screen(/\[FAIL\] Configuration/);
+  await cli.screen(/\[OK\] OMP version/);
+  cli.send('q');
+  await cli.screen(/fixture-parent/);
+  expect(cli.requests).toEqual([]);
+}, 20000);
+
 test('normal OMP chat stays untouched, then two disjoint writers start before the overlapping writer', async () => {
   const release = Promise.withResolvers<void>();
   const started: string[] = [];

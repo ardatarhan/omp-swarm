@@ -257,3 +257,28 @@ test('deactivation preserves preexisting tools and loadout changes made during a
   expect(disabled.active).toEqual(['read_board', 'task', 'edit']);
   expect(disabled.owned).toEqual([]);
 });
+
+test('doctor, export and --preset parse cleanly, reject invalid arguments without dispatching, and expose completions', () => {
+  expect(parse('doctor')).toEqual({ action: 'doctor' });
+  expect(parse('DOCTOR')).toEqual({ action: 'doctor' });
+  expect(parse('doctor the failing suite')).toEqual({ action: 'start', goal: 'doctor the failing suite' });
+
+  expect(parse('export')).toEqual({ action: 'export', format: 'md' });
+  expect(parse('export md')).toEqual({ action: 'export', format: 'md' });
+  expect(parse('export JSON')).toEqual({ action: 'export', format: 'json' });
+  expect(parse('export yaml')).toEqual({ action: 'export', format: 'md', invalid: 'yaml' });
+  expect(parse('export md extra')).toEqual({ action: 'export', format: 'md', invalid: 'md extra' });
+  expect(parse('exporting CSV files')).toEqual({ action: 'start', goal: 'exporting CSV files' });
+
+  expect(parse('--preset ship Build  the API')).toEqual({ action: 'start', preset: 'ship', goal: 'Build  the API' });
+  expect(parse('--preset=Review_1 Check auth\nnow')).toEqual({ action: 'start', preset: 'review_1', goal: 'Check auth\nnow' });
+  for (const bad of ['--preset', '--preset=', '--preset ship', '--preset=ship', '--preset _bad Build', '--preset=bad/name Build']) {
+    const parsed = parse(bad);
+    expect(parsed.action, bad).toBe('start');
+    expect((parsed as { invalid?: string }).invalid, bad).toBeTruthy();
+    expect((parsed as { goal: string }).goal, bad).toBe('');
+  }
+
+  expect(completions('doc')?.map(item => item.value)).toContain('doctor');
+  expect(completions('exp')?.map(item => item.value)).toEqual(['export', 'export md', 'export json']);
+});

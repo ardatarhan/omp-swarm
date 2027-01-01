@@ -1,8 +1,10 @@
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { getAgentDir } from '@oh-my-pi/pi-utils/dirs';
 import { languageModes, resolveLanguage, t, type LanguageMode } from './src/language.ts';
-import { loadSettings } from './src/config.ts';
+import { loadSettings, resolvePreset } from './src/config.ts';
 import { changeConfig, configError, showConfig } from './src/config-ui.ts';
+import { openDoctor } from './src/doctor.ts';
+import { exportCommand } from './src/export.ts';
 import { initializeProfile, setProfileLanguage } from './src/profile.ts';
 import { addresseeVerdict, address, completions, liveRecipients, parse, toolDelta } from './src/commands.ts';
 import { wrapAutocompleteProvider } from './src/composer.ts';
@@ -182,11 +184,27 @@ export default function activate(pi: ExtensionAPI) {
   });
 
   pi.registerCommand('swarm', {
-    description: 'Swarm · <goal> · board · agents · diff [name] · resume [name] · web · web stop · config [edit|reset] · lang tr|en|auto · stop',
+    description: 'Swarm · [--preset <name>] <goal> · board · agents · diff [name] · export [md|json] · doctor · resume [name] · web · web stop · config [edit|reset] · lang tr|en|auto · stop',
     getArgumentCompletions: completions,
     async handler(args, ctx) {
       if (ctx.agent.kind !== 'main') return;
       const request = parse(args);
+      if (request.action === 'doctor') {
+        await openDoctor(ctx, language());
+        return;
+      }
+      if (request.action === 'start' && request.invalid) {
+        return ctx.ui.notify(
+          t(language(), 'Kullanım: /swarm --preset <isim> <görev>', 'Usage: /swarm --preset <name> <goal>'),
+          'warning',
+        );
+      }
+      if (request.action === 'export' && request.invalid) {
+        return ctx.ui.notify(
+          t(language(), 'Kullanım: /swarm export [md|json]', 'Usage: /swarm export [md|json]'),
+          'warning',
+        );
+      }
       try {
         if (request.action === 'config' && request.value) {
           const mode = await changeConfig(ctx, profile, request.value, language());
@@ -212,6 +230,7 @@ export default function activate(pi: ExtensionAPI) {
           applyLanguage(settings.language);
           if (request.action === 'config') return await showConfig(ctx, settings, language());
           requireSwarmHost(ctx, settings.config, language());
+          if (request.action === 'start' && request.preset) resolvePreset(settings.config, request.preset);
         }
       } catch (error) {
         return configError(ctx, error);
@@ -220,6 +239,12 @@ export default function activate(pi: ExtensionAPI) {
       if (request.action === 'prompt') {
         if (ctx.mode === 'tui') ctx.ui.setEditorText('/swarm ');
         else ctx.ui.notify(t(lang, '/swarm <görev>', '/swarm <goal>'), 'info');
+        return;
+      }
+      if (request.action === 'export') {
+        if (!current) await bind(ctx);
+        if (!current) return;
+        await exportCommand(ctx, current.board, request.format, lang);
         return;
       }
       if (request.action === 'diff') {
@@ -286,12 +311,12 @@ export default function activate(pi: ExtensionAPI) {
           await setTools(true);
           if (current !== swarm) return;
           try {
-            await swarm.start(request.goal);
+            await swarm.start(request.goal, request.preset);
             if (current !== swarm) return;
             if (fresh) attach(swarm);
             await pi.sendUserMessage(`${t(lang, 'Swarm görevi', 'Swarm task')}: ${request.goal}`, { deliverAs: 'steer' });
           } catch (error) {
-            if (current === swarm && !swarm.active) await setTools(false);
+            if (current === swarm && (fresh || !swarm.active)) await setTools(false);
             throw error;
           }
         }
