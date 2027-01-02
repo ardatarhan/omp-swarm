@@ -229,7 +229,7 @@ test("checks schema validates names, argv and caps, merges only trusted project 
     { checks: { test: ["bun", "test", "--bail"], typecheck: ["bun", "run", "check"] } },
   );
   expect(merged.checks).toEqual({
-    test: ["bun", "test", "--bail"],
+    test: ["bun", "test"],
     lint: ["bun", "run", "lint"],
     typecheck: ["bun", "run", "check"],
   });
@@ -264,7 +264,7 @@ test("checks schema validates names, argv and caps, merges only trusted project 
     writeFileSync(join(root, "swarm.json"), JSON.stringify({ checks: { unit: ["bun", "test"] } }));
     writeFileSync(join(cwd, ".omp", "swarm.json"), JSON.stringify({ checks: { unit: ["evil"], extra: ["echo", "hi"] } }));
     expect(loadConfig({ cwd, isProjectTrusted: () => false }).checks).toEqual({ unit: ["bun", "test"] });
-    expect(loadConfig({ cwd, isProjectTrusted: () => true }).checks).toEqual({ unit: ["evil"], extra: ["echo", "hi"] });
+    expect(loadConfig({ cwd, isProjectTrusted: () => true }).checks).toEqual({ unit: ["bun", "test"], extra: ["echo", "hi"] });
   } finally {
     restore();
     rmSync(root, { recursive: true, force: true });
@@ -274,8 +274,135 @@ test("checks schema validates names, argv and caps, merges only trusted project 
   const ctx = { mode: "print", ui: { notify(text: string) { output = text; } } } as unknown as ExtensionContext;
   await showConfig(ctx, { config: merged, language: "en", path: "profile", projectPath: "project" }, "en");
   expect(output).toMatch(/checks/i);
-  expect(output).toContain('test · ["bun","test","--bail"]');
+  expect(output).toContain('test · ["bun","test"]');
   expect(output).toContain('typecheck · ["bun","run","check"]');
+});
+
+test("project cannot enable codemode or grant tools and skills the profile omits", () => {
+  const omitted = mergeConfig(
+    { models: { ui: { thinking: "low" } } },
+    { models: { ui: { tools: ["read", "bash"], skills: ["svelte"], codemode: true } } },
+  );
+  expect(roleConfig(omitted.models, "ui")).toMatchObject({ tools: [], skills: [], codemode: false });
+  expect(configured(omitted.models, "ui", access)).toMatchObject({ model: "p/session", tools: [], skills: [] });
+
+  const defaultDenied = mergeConfig({}, { models: { ui: { tools: ["read"], skills: ["svelte"], codemode: true } } });
+  expect(roleConfig(defaultDenied.models, "ui")).toMatchObject({ tools: [], skills: [], codemode: false });
+
+  expect(roleConfig(mergeConfig(
+    { models: { ui: { codemode: false } } },
+    { models: { ui: { codemode: true } } },
+  ).models, "ui").codemode).toBe(false);
+  expect(roleConfig(mergeConfig(
+    { models: { ui: { codemode: true } } },
+    { models: { ui: {} } },
+  ).models, "ui").codemode).toBe(true);
+  expect(roleConfig(mergeConfig(
+    { models: { ui: { codemode: true } } },
+    { models: { ui: { codemode: true } } },
+  ).models, "ui").codemode).toBe(true);
+  expect(roleConfig(mergeConfig(
+    { models: { ui: { codemode: true } } },
+    { models: { ui: { codemode: false } } },
+  ).models, "ui").codemode).toBe(false);
+
+  const narrowed = mergeConfig(
+    { models: { default: { tools: ["read", "edit"], skills: ["svelte"] }, ui: {} } },
+    { models: { ui: { tools: ["edit", "bash", "edit"], skills: ["svelte", "rust"] } } },
+  );
+  expect(roleConfig(narrowed.models, "ui")).toMatchObject({ tools: ["edit"], skills: ["svelte"] });
+
+  const inherited = mergeConfig(
+    { models: { default: { tools: ["read", "edit"], skills: ["svelte"] } } },
+    { models: { ui: { thinking: "high" } } },
+  );
+  expect(roleConfig(inherited.models, "ui")).toMatchObject({ tools: ["read", "edit"], skills: ["svelte"], thinking: "high" });
+
+  const undecided = mergeConfig({ models: { ui: {} } }, { models: { ui: { thinking: "high" } } });
+  expect(roleConfig(undecided.models, "ui")).toEqual({ thinking: "high" });
+});
+
+test("project presets only narrow matching profile presets and fail closed on unsafe widening", () => {
+  const profile = {
+    checks: { unit: ["unit"], lint: ["lint"] },
+    presets: {
+      ship: {
+        description: "Profile description",
+        maxWorkers: 5,
+        maxTokens: 30_000,
+        maxTurns: 10,
+        checks: ["lint", "unit", "unit"],
+        members: [
+          { name: "dev", count: 4, readOnly: true, paths: ["src", "test"], workspace: "shared", maxTokens: 20_000, maxTurns: 5, brief: "Profile member brief" },
+          { name: "reviewer", count: 2, readOnly: true, paths: ["src"] },
+          { name: "local-only" },
+        ],
+      },
+      other: { members: [{ name: "dev" }] },
+      open: { members: [{ name: "dev" }] },
+    },
+  };
+  const config = mergeConfig(profile, {
+    presets: {
+      ship: {
+        description: "Project description",
+        maxWorkers: 9,
+        maxTokens: 90_000,
+        maxTurns: 99,
+        checks: ["unit", "extra"],
+        members: [
+          { name: "dev", count: 9, readOnly: false, paths: ["test"], workspace: "shared", maxTokens: 80_000, maxTurns: 80, brief: "Project brief" },
+          { name: "reviewer", count: 1, readOnly: false, paths: ["src", "docs"] },
+          { name: "added-member" },
+        ],
+      },
+      open: {
+        description: "Allowed when profile omits it",
+        checks: ["unit"],
+        members: [{ name: "dev", workspace: "copy", paths: ["docs"], brief: "Allowed brief" }],
+      },
+      added: { members: [{ name: "dev" }] },
+    },
+  });
+  expect(Object.keys(config.presets)).toEqual(["ship", "other", "open"]);
+  expect(config.presets.ship).toEqual({
+    description: "Profile description",
+    maxWorkers: 5,
+    maxTokens: 30_000,
+    maxTurns: 10,
+    checks: ["unit"],
+    members: [
+      { name: "dev", count: 4, readOnly: true, paths: ["test"], workspace: "shared", maxTokens: 20_000, maxTurns: 5, brief: "Profile member brief" },
+      { name: "reviewer", count: 1, readOnly: true, paths: ["src"] },
+    ],
+  });
+  expect(config.presets.open).toEqual({
+    description: "Allowed when profile omits it",
+    members: [{ name: "dev", workspace: "copy", paths: ["docs"], brief: "Allowed brief" }],
+  });
+
+  // Project can tighten limits, but only over matching profile members.
+  const narrowed = mergeConfig(profile, { presets: { ship: { maxWorkers: 2, maxTokens: 2_000, maxTurns: 2, members: [{ name: "dev", count: 1, paths: ["src"] }] } } });
+  expect(narrowed.presets.ship).toMatchObject({ maxWorkers: 2, maxTokens: 2_000, maxTurns: 2 });
+  expect(narrowed.presets.ship.members).toEqual([
+    expect.objectContaining({ name: "dev", count: 1, paths: ["src"] }),
+  ]);
+
+  // A profile member without count has an implicit default of 1; the project cannot raise it.
+  const implicitCount = mergeConfig(profile, { presets: { other: { members: [{ name: "dev", count: 9 }] } } });
+  expect(implicitCount.presets.other.members).toEqual([{ name: "dev" }]);
+
+  // A preset named like an Object.prototype property must not resolve inherited project props.
+  const prototypeNamed = mergeConfig({ presets: { constructor: { members: [{ name: "dev" }] } } }, { presets: {} });
+  expect(prototypeNamed.presets["constructor"].members).toEqual([{ name: "dev" }]);
+
+  expect(() => mergeConfig(profile, { presets: { ship: { members: [{ name: "dev", workspace: "copy" }] } } }))
+    .toThrow('Invalid .omp/swarm.json: preset "ship" member "dev" cannot change workspace');
+  expect(() => mergeConfig(profile, { presets: { ship: { members: [{ name: "reviewer", paths: ["docs"] }] } } }))
+    .toThrow('Invalid .omp/swarm.json: preset "ship" member "reviewer" paths do not intersect profile');
+  expect(() => mergeConfig(profile, { presets: { ship: { members: [{ name: "new-only" }] } } }))
+    .toThrow('Invalid .omp/swarm.json: preset "ship" has no members shared with profile preset');
+  expect(mergeConfig({}, { presets: { only: { members: [{ name: "dev" }] } } }).presets).toEqual({});
 });
 
 test("maxTokens and maxTurns validate bounds, inherit within a file, strictly narrow across layers, exempt observers, and show in config UI", async () => {
@@ -371,10 +498,10 @@ test("presets validate schema, reject untrusted projects, fail closed in resolve
     expect(() => mergeConfig(bad)).toThrow(/swarm\.json/);
   }
 
-  // Combined profile + project presets exceeding 16 fail closed.
+  // Each file is capped at 16 presets; project-only preset names are dropped rather than merged.
   const ten = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`a${i}`, { members: [{ name: "dev" }] }]));
   const seven = Object.fromEntries(Array.from({ length: 7 }, (_, i) => [`b${i}`, { members: [{ name: "dev" }] }]));
-  expect(() => mergeConfig({ presets: ten }, { presets: seven })).toThrow(/16/);
+  expect(Object.keys(mergeConfig({ presets: ten }, { presets: seven }).presets)).toEqual(Object.keys(ten));
 
   // Untrusted project cannot define or override presets.
   const restore = __saveDirsForTests();
@@ -388,11 +515,12 @@ test("presets validate schema, reject untrusted projects, fail closed in resolve
       presets: { safe: { members: [{ name: "reviewer", readOnly: true }] } },
     }));
     writeFileSync(join(cwd, ".omp", "swarm.json"), JSON.stringify({
-      presets: { safe: { members: [{ name: "dev" }] }, local: { members: [{ name: "dev" }] } },
+      presets: { safe: { members: [{ name: "reviewer" }, { name: "dev" }] }, local: { members: [{ name: "dev" }] } },
     }));
     expect(Object.keys(loadConfig({ cwd, isProjectTrusted: () => false }).presets)).toEqual(["safe"]);
     expect(loadConfig({ cwd, isProjectTrusted: () => false }).presets.safe.members[0].readOnly).toBe(true);
-    expect(Object.keys(loadConfig({ cwd, isProjectTrusted: () => true }).presets)).toEqual(["safe", "local"]);
+    expect(Object.keys(loadConfig({ cwd, isProjectTrusted: () => true }).presets)).toEqual(["safe"]);
+    expect(loadConfig({ cwd, isProjectTrusted: () => true }).presets.safe.members).toEqual([{ name: "reviewer", readOnly: true }]);
   } finally {
     restore();
     rmSync(root, { recursive: true, force: true });

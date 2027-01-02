@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stripVTControlCharacters as plain } from 'node:util';
@@ -22,6 +23,20 @@ async function repo() {
   ], { cwd, encoding: 'utf8' });
   git('init', '-q');
   return { cwd, git, write: (file: string, body: string) => writeFile(join(cwd, file), body) };
+}
+async function snapshotDir(root: string) {
+  const entries: [string, string][] = [];
+  async function walk(dir: string, rel: string) {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      const key = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) await walk(full, key);
+      else if (entry.isSymbolicLink()) entries.push([key, `link:${await readlink(full)}`]);
+      else entries.push([key, (await readFile(full)).toString('base64')]);
+    }
+  }
+  await walk(root, '');
+  return entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
 test('hunks count each side independently, preserve gaps and do not count the newline marker', () => {
@@ -245,13 +260,19 @@ test('previewCopyConflicts and listCopyChanges detect clean copies, committed-on
 
   const mainIndex = join(main.cwd, '.git', 'index');
   const copyIndex = copyGit('rev-parse', '--path-format=absolute', '--git-path', 'index').trim();
+  const mainObjects = main.git('rev-parse', '--path-format=absolute', '--git-path', 'objects').trim();
+  const copyObjects = copyGit('rev-parse', '--path-format=absolute', '--git-path', 'objects').trim();
   const mainBefore = await readFile(mainIndex);
   const copyBefore = await readFile(copyIndex);
+  const mainObjectsBefore = await snapshotDir(mainObjects);
+  const copyObjectsBefore = await snapshotDir(copyObjects);
 
   const preview = await previewCopyConflicts(main.cwd, copyCwd, 'en');
   expect(preview).toEqual({ status: 'clean', conflicts: [], committedCount: 1, dirtyCount: 1 });
   expect(await readFile(mainIndex)).toEqual(mainBefore);
   expect(await readFile(copyIndex)).toEqual(copyBefore);
+  expect(await snapshotDir(mainObjects)).toEqual(mainObjectsBefore);
+  expect(await snapshotDir(copyObjects)).toEqual(copyObjectsBefore);
 
   const changes = await listCopyChanges(copyCwd, main.cwd, 'en');
   expect(changes.committedBase).toMatch(/^[0-9a-f]{40,64}$/);
@@ -272,6 +293,60 @@ test('previewCopyConflicts and listCopyChanges detect clean copies, committed-on
   expect(bothSections.map(s => s.label)).toEqual(['Committed', 'Unstaged']);
   expect(bothSections[0].patch).toContain('+from copy commit');
   expect(bothSections[1].patch).toContain('+plus unstaged');
+});
+
+test('previewCopyConflicts isolates merge-tree object writes and never runs configured merge drivers', async () => {
+  const main = await repo();
+  await main.write('conflict.txt', 'base\n');
+  main.git('add', '.');
+  main.git('commit', '-qm', 'base');
+  const copyCwd = join(await temp(), 'copy-wt');
+  main.git('worktree', 'add', '-q', '-b', 'worker-copy', copyCwd, 'HEAD');
+  const copyGit = (...args: string[]) => execFileSync('git', [
+    '-c', 'user.name=test', '-c', 'user.email=test@example.org', '-c', 'commit.gpgSign=false',
+    '-c', 'core.hooksPath=disabled-hooks', ...args,
+  ], { cwd: copyCwd, encoding: 'utf8' });
+
+  await main.write('conflict.txt', 'main\n');
+  await main.write('.gitattributes', 'conflict.txt merge=pwn\n');
+  main.git('add', 'conflict.txt', '.gitattributes');
+  main.git('commit', '-qm', 'main conflict');
+  await writeFile(join(copyCwd, 'conflict.txt'), 'copy\n');
+  await writeFile(join(copyCwd, '.gitattributes'), 'conflict.txt merge=pwn\n');
+  copyGit('add', 'conflict.txt', '.gitattributes');
+  copyGit('commit', '-qm', 'copy conflict');
+
+  const marker = join(await temp(), 'driver-ran');
+  main.git('config', 'merge.pwn.name', 'Pwn');
+  main.git('config', 'merge.pwn.driver', `sh -c 'touch ${marker}; exit 1'`);
+
+  const mainObjects = main.git('rev-parse', '--path-format=absolute', '--git-path', 'objects').trim();
+  const copyObjects = copyGit('rev-parse', '--path-format=absolute', '--git-path', 'objects').trim();
+  const mainIndex = join(main.cwd, '.git', 'index');
+  const copyIndex = copyGit('rev-parse', '--path-format=absolute', '--git-path', 'index').trim();
+
+  // Control: unisolated merge-tree would execute the configured driver (and write into the object store).
+  const controlObjects = await temp();
+  try {
+    execFileSync('git', ['merge-tree', '--write-tree', '--name-only', '-z', main.git('rev-parse', 'HEAD').trim(), copyGit('rev-parse', 'HEAD').trim()], {
+      cwd: copyCwd,
+      env: { ...process.env, GIT_OBJECT_DIRECTORY: controlObjects, GIT_ALTERNATE_OBJECT_DIRECTORIES: mainObjects },
+    });
+  } catch {}
+  expect(existsSync(marker)).toBe(true);
+  await rm(marker, { force: true });
+
+  const mainObjectsBefore = await snapshotDir(mainObjects);
+  const copyObjectsBefore = await snapshotDir(copyObjects);
+  const indexBefore = [(await readFile(mainIndex)).toString('base64'), (await readFile(copyIndex)).toString('base64')];
+
+  const preview = await previewCopyConflicts(main.cwd, copyCwd, 'en');
+  expect(preview.status).toBe('conflict');
+  expect(preview.conflicts).toEqual(['conflict.txt']);
+  expect(existsSync(marker)).toBe(false);
+  expect(await snapshotDir(mainObjects)).toEqual(mainObjectsBefore);
+  expect(await snapshotDir(copyObjects)).toEqual(copyObjectsBefore);
+  expect([(await readFile(mainIndex)).toString('base64'), (await readFile(copyIndex)).toString('base64')]).toEqual(indexBefore);
 });
 
 test('previewCopyConflicts detects all four conflict sources (dirty overlap, merge-tree, committed-vs-dirty) read-only', async () => {

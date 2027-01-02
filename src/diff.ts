@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
 import { constants, existsSync } from 'node:fs';
-import { lstat, open, readlink, realpath } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { lstat, mkdtemp, open, readlink, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, delimiter, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { truncate, visibleWidth, wrapChars } from '@oh-my-pi/pi-tui/text/width';
@@ -45,11 +46,11 @@ function gitEnv() {
 type GitRawResult = { ok: true; code: 0; stdout: Buffer; stderr: Buffer }
   | { ok: false; code?: string | number; stdout: Buffer; stderr: Buffer; killed?: boolean };
 
-async function gitRaw(cwd: string, args: string[], maxBuffer = 4 * 1024 * 1024): Promise<GitRawResult> {
+async function gitRaw(cwd: string, args: string[], maxBuffer = 4 * 1024 * 1024, env?: NodeJS.ProcessEnv): Promise<GitRawResult> {
   try {
     const { stdout, stderr } = await run('git', [
       '--no-literal-pathspecs', '-c', 'core.fsmonitor=false', '-c', 'core.quotePath=false', ...args,
-    ], { cwd, env: gitEnv(), timeout: 5000, maxBuffer, encoding: 'buffer' });
+    ], { cwd, env: { ...gitEnv(), ...env }, timeout: 5000, maxBuffer, encoding: 'buffer' });
     return { ok: true, code: 0, stdout, stderr };
   } catch (error) {
     const e = error as Error & { code?: string | number; stdout?: Buffer; stderr?: Buffer; killed?: boolean };
@@ -200,25 +201,56 @@ export async function previewCopyConflicts(
   }
 
   // (b) Commit-vs-commit conflicts via read-only `git merge-tree --write-tree --name-only -z`.
+  // Isolate object writes in a temporary object directory and neutralize configured merge drivers,
+  // so the preview neither changes either repository's object DB nor runs arbitrary driver commands.
   let mergeTreeReason: string | undefined;
   if (committedCount > 0) {
-    const mt = await gitRaw(copyInfo.root, ['merge-tree', '--write-tree', '--name-only', '-z', mainInfo.head, copyInfo.head]);
-    if (mt.ok) {
-      // Exit 0 -> clean merge.
-    } else if (mt.code === 1) {
-      const parsed = parseMergeTreeConflicts(mt.stdout);
-      if (parsed) {
-        for (const path of parsed) conflicts.add(path);
+    let objectDir: string | undefined;
+    try {
+      const [mainObjectsRes, copyObjectsRes, driversRes] = await Promise.all([
+        gitRaw(mainInfo.root, ['rev-parse', '--path-format=absolute', '--git-path', 'objects']),
+        gitRaw(copyInfo.root, ['rev-parse', '--path-format=absolute', '--git-path', 'objects']),
+        gitRaw(copyInfo.root, ['config', '--name-only', '-z', '--get-regexp', '^merge\\..*\\.driver$']),
+      ]);
+      if (!mainObjectsRes.ok || !copyObjectsRes.ok || (!driversRes.ok && driversRes.code !== 1)) {
+        mergeTreeReason = t(lang, 'Geçici nesne dizini hazırlanamadı.', 'Could not prepare temporary object directory.');
       } else {
-        mergeTreeReason = t(lang, 'git merge-tree çıktısı ayrıştırılamadı.', 'Could not parse git merge-tree output.');
+        objectDir = await mkdtemp(join(tmpdir(), 'omp-swarm-objects-'));
+        const mainObjects = mainObjectsRes.stdout.toString('utf8').trim();
+        const copyObjects = copyObjectsRes.stdout.toString('utf8').trim();
+        const alternates = mainObjects === copyObjects ? mainObjects : `${mainObjects}${delimiter}${copyObjects}`;
+        const driverKeys = driversRes.ok
+          ? driversRes.stdout.toString('utf8').split('\0').filter(Boolean)
+          : [];
+        const mt = await gitRaw(copyInfo.root, [
+          ...driverKeys.flatMap(key => ['-c', `${key}=false`]),
+          'merge-tree', '--write-tree', '--name-only', '-z', mainInfo.head, copyInfo.head,
+        ], undefined, {
+          GIT_OBJECT_DIRECTORY: objectDir,
+          GIT_ALTERNATE_OBJECT_DIRECTORIES: alternates,
+        });
+        if (mt.ok) {
+          // Exit 0 -> clean merge.
+        } else if (mt.code === 1) {
+          const parsed = parseMergeTreeConflicts(mt.stdout);
+          if (parsed) {
+            for (const path of parsed) conflicts.add(path);
+          } else {
+            mergeTreeReason = t(lang, 'git merge-tree çıktısı ayrıştırılamadı.', 'Could not parse git merge-tree output.');
+          }
+        } else {
+          const stderr = mt.stderr.toString('utf8').trim();
+          if (mt.code === 129 || /unknown option|usage: git merge-tree/i.test(stderr)) {
+            mergeTreeReason = t(lang, 'Git sürümü merge-tree --write-tree desteklemiyor.', 'Git version does not support merge-tree --write-tree.');
+          } else if (mainInfo.head !== mergeBase) {
+            mergeTreeReason = stderr || t(lang, 'git merge-tree çalıştırılamadı.', 'git merge-tree failed.');
+          }
+        }
       }
-    } else {
-      const stderr = mt.stderr.toString('utf8').trim();
-      if (mt.code === 129 || /unknown option|usage: git merge-tree/i.test(stderr)) {
-        mergeTreeReason = t(lang, 'Git sürümü merge-tree --write-tree desteklemiyor.', 'Git version does not support merge-tree --write-tree.');
-      } else if (mainInfo.head !== mergeBase) {
-        mergeTreeReason = stderr || t(lang, 'git merge-tree çalıştırılamadı.', 'git merge-tree failed.');
-      }
+    } catch (error) {
+      mergeTreeReason = error instanceof Error ? error.message : t(lang, 'Geçici nesne dizini hazırlanamadı.', 'Could not prepare temporary object directory.');
+    } finally {
+      if (objectDir) await rm(objectDir, { recursive: true, force: true }).catch(() => {});
     }
   }
 

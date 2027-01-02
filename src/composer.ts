@@ -1,7 +1,7 @@
 import type { AutocompleteProviderFactory as FactoryType } from '@oh-my-pi/pi-coding-agent/extensibility/extensions/types';
 import {
-  applyMemberName, applyMentionToken, inPlaceMemberMention, isMemberMentionRow,
-  memberNameItems, memberOnlySnapshot, memberToken, mergeMemberMentions,
+  applyMentionToken, inPlaceMemberMention, isMemberMentionRow,
+  memberNameItems, memberOnlySnapshot, mergeMemberMentions,
 } from './commands.ts';
 
 /** The host provider passed into every extension factory; not exported directly by the host. */
@@ -9,13 +9,36 @@ type AutocompleteProvider = Parameters<FactoryType>[0];
 
 /** The shape of the host's unified mention snapshot, as produced by prompt-actions. */
 type MentionSnapshot = {
-  items: readonly unknown[];
+  items: readonly MentionItem[];
   prefix: string;
-  query: { query: string };
-  mention: { pickerItems: readonly unknown[]; order: readonly unknown[] };
+  hasAsyncPending: boolean;
+  query: {
+    trigger: '@' | '^' | '#';
+    prefix: string;
+    query: string;
+    rawBody: string;
+    syntaxLock?: string;
+    subKind?: string;
+    quoted?: boolean;
+    fileLineSuffix?: string;
+    modelSuffix?: unknown;
+  };
+  mention: {
+    lockedScope?: string;
+    scopes: readonly { id: string; label: string; icon: string; count?: number }[];
+    scope?: string;
+    typed: string;
+    columns: readonly unknown[];
+    pickerItems: readonly unknown[];
+    order: readonly unknown[];
+    loading: boolean;
+    query: string;
+    prefix: string;
+    trigger: '@' | '^' | '#';
+  };
 };
 
-type MentionItem = { value: string; insertText?: string };
+type MentionItem = { value: string; label?: string; icon?: string; insertText?: string };
 
 /** Mention methods exist at runtime (`src/autocomplete/prompt-actions.ts`) but are missing
  *  from the published `AutocompleteProvider` typings, so they are declared structurally. */
@@ -51,8 +74,7 @@ export function wrapAutocompleteProvider(base: AutocompleteProvider, getNames: (
   // The host returned no snapshot (e.g. no file matches this token): members can still be
   // the only candidates, so build a member-only snapshot rather than dropping the popup.
   const merge = (snapshot: MentionSnapshot | null, token: string): MentionSnapshot | null =>
-    (mergeMemberMentions as (snapshot: MentionSnapshot | null, names: readonly string[], token: string) => MentionSnapshot | null)(
-      snapshot ?? memberOnlySnapshot(getNames() ?? [], token), getNames() ?? [], token);
+    mergeMemberMentions(snapshot ?? memberOnlySnapshot(getNames() ?? [], token), getNames() ?? [], token);
   const syncMention = host.trySyncMentionCompletion && ((lines: string[], line: number, col: number, lock?: string) => {
     const token = tokenAt(lines, line, col);
     if (token === undefined || (lock && lock !== 'chat')) return host.trySyncMentionCompletion!(lines, line, col, lock);
@@ -111,11 +133,15 @@ export function wrapAutocompleteProvider(base: AutocompleteProvider, getNames: (
       item: Parameters<AutocompleteProvider['applyCompletion']>[3],
       prefix: string,
     ) {
-      if (cursorLine === 0 && item.icon === '@' && memberToken(lines[0] ?? '') !== undefined) {
-        const applied = applyMemberName(item.value);
-        const next = [...lines];
-        next[0] = applied.line;
-        return { lines: next, cursorLine: 0, cursorCol: applied.cursorCol };
+      // Only a member row under an in-place first-line `@token` is ours; replace just the
+      // token before the caret so text after it (and after the caret) survives.
+      if (
+        cursorLine === 0 &&
+        item.icon === '@' &&
+        inPlaceMemberMention(lines, 0, cursorCol) !== undefined &&
+        getNames()?.includes(item.value)
+      ) {
+        return applyMentionToken(lines, 0, cursorCol, prefix, `@${item.value}`);
       }
       return base.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
     },

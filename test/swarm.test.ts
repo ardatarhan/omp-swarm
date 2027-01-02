@@ -1343,10 +1343,10 @@ test('Swarm.resumeBudget, /swarm resume, post warnings, and journal replay handl
   expect(board.teamBudgetExtension).toBeUndefined();
 });
 
-test('presets fail closed on start, enforce readOnly/caps/paths/maxWorkers on add, gate finish on Swarm-verified requiredChecks, and survive replay', async () => {
+test('presets fail closed on start, enforce readOnly/caps/paths/maxWorkers/workspace on add, gate finish on Swarm-verified requiredChecks, and survive replay', async () => {
   const f = await evidenceFixture();
   const { swarm, board, branch, cwd, finish, park } = f;
-  writeFileSync(join(cwd, '.omp', 'swarm.json'), JSON.stringify({
+  writeFileSync(join(cwd, '..', 'swarm.json'), JSON.stringify({
     maxWorkers: 6,
     checks: {
       unit: [process.execPath, '-e', 'console.log("unit-ok")'],
@@ -1404,11 +1404,17 @@ test('presets fail closed on start, enforce readOnly/caps/paths/maxWorkers on ad
   expect(coder1.maxTokens).toBe(1500);
   expect(coder1.maxTurns).toBe(2);
   expect(coder1.paths).toEqual(['src']);
+  // The preset member brief becomes part of the worker's public assignment.
+  expect(coder1.brief).toBe('UNTRUSTED-MEMBER-BRIEF\n\nImplement');
+  expect(board.posts.at(-1)?.body).toContain('UNTRUSTED-MEMBER-BRIEF\n\nImplement');
 
-  // Preset maxWorkers: 3 allows coder-2 (3rd worker) and blocks adding a 4th live worker even though config.maxWorkers is 6.
+  // Preset maxWorkers: 3 allows coder-2 (3rd worker) and blocks a 4th live worker even though config.maxWorkers is 6.
   await swarm.manage({ action: 'add', name: 'coder-2', brief: 'Second shard' });
   park('coder-2');
-  await expect(swarm.manage({ action: 'add', name: 'extra', brief: 'Overflow' })).rejects.toThrow(/Maximum 3 live workers/);
+  await expect(swarm.manage({ action: 'add', name: 'coder-3', brief: 'Third shard' }))
+    .rejects.toThrow('Preset "secure" allows at most 2 worker(s) for member "coder"');
+  await expect(swarm.manage({ action: 'add', name: 'extra', brief: 'Overflow' }))
+    .rejects.toThrow('Worker @extra is not part of active preset "secure".');
 
   // finish() rejects even when board.evidence is empty because requiredChecks ('unit', 'lint') are missing.
   expect(board.evidence).toEqual([]);
@@ -1461,15 +1467,15 @@ test('presets fail closed on start, enforce readOnly/caps/paths/maxWorkers on ad
   expect(board.preset).toBeUndefined();
   expect(board.requiredChecks).toBeUndefined();
 
-  // Hyphen-prefix matching prevents escaping preset constraints via suffixed names (picking longest prefix),
-  // while leaving unrelated names unaffected.
-  writeFileSync(join(cwd, '.omp', 'swarm.json'), JSON.stringify({
+  // Hyphen-prefix matching prevents escaping preset constraints via suffixed names (picking longest prefix);
+  // preset members are also capped by count and unrelated names are rejected while a preset is active.
+  writeFileSync(join(cwd, '..', 'swarm.json'), JSON.stringify({
     maxWorkers: 8,
     presets: {
       review: {
         maxWorkers: 8,
         members: [
-          { name: 'reviewer', readOnly: true, maxTokens: 4000, maxTurns: 3 },
+          { name: 'reviewer', count: 3, readOnly: true, maxTokens: 4000, maxTurns: 3 },
           { name: 'reviewer-sec', readOnly: true, maxTokens: 2000, maxTurns: 1 },
         ],
       },
@@ -1487,16 +1493,67 @@ test('presets fail closed on start, enforce readOnly/caps/paths/maxWorkers on ad
   await swarm.manage({ action: 'add', name: 'reviewer-sec-1', brief: 'Security audit', readOnly: false });
   park('reviewer-sec-1');
   expect(board.members.get('reviewer-sec-1')).toMatchObject({ readOnly: true, maxTokens: 2000, maxTurns: 1 });
+  await expect(swarm.manage({ action: 'add', name: 'reviewer-sec-2', brief: 'Second security audit' }))
+    .rejects.toThrow('Preset "review" allows at most 1 worker(s) for member "reviewer-sec"');
 
-  await swarm.manage({ action: 'add', name: 'reviewer', count: 3, brief: 'Batch review', readOnly: false });
-  for (const shard of ['reviewer-1', 'reviewer-2', 'reviewer-3']) {
+  // reviewer-extra already counts as one reviewer; adding two more fills the count=3 cap.
+  await swarm.manage({ action: 'add', name: 'reviewer', count: 2, brief: 'Batch review', readOnly: false });
+  for (const shard of ['reviewer-1', 'reviewer-2']) {
     park(shard);
     expect(board.members.get(shard)).toMatchObject({ readOnly: true, maxTokens: 4000, maxTurns: 3 });
   }
+  await expect(swarm.manage({ action: 'add', name: 'reviewer-3', brief: 'Overflow review' }))
+    .rejects.toThrow('Preset "review" allows at most 3 worker(s) for member "reviewer"');
 
-  // Unrelated worker name is not forced readOnly or given reviewer's caps.
+  // Unrelated worker names are rejected while a preset is active.
+  await expect(swarm.manage({ action: 'add', name: 'helper', brief: 'Write fix', readOnly: false }))
+    .rejects.toThrow('Worker @helper is not part of active preset "review".');
+
+  // Without an active preset, unrelated workers keep normal role behavior.
+  await swarm.start('No preset goal');
   await swarm.manage({ action: 'add', name: 'helper', brief: 'Write fix', readOnly: false });
   park('helper');
   expect(board.members.get('helper')?.readOnly).toBe(false);
   expect(board.members.get('helper')?.maxTokens).toBeUndefined();
+});
+
+test('preset workspace requirements choose copy or shared, reject mismatches and enforce combined brief size', async () => {
+  const { swarm, board, cwd, park } = await evidenceFixture();
+  writeFileSync(join(cwd, '..', 'swarm.json'), JSON.stringify({
+    maxWorkers: 8,
+    presets: {
+      copies: { members: [{ name: 'lead' }, { name: 'copyist', workspace: 'copy' }] },
+      shared: { members: [{ name: 'lead' }, { name: 'sharer', workspace: 'shared' }] },
+    },
+  }));
+  await swarm.start('Copy work', 'copies');
+  await swarm.manage({ action: 'add', name: 'lead', brief: 'Integrate' });
+  park('lead');
+  await expect(swarm.manage({ action: 'add', name: 'copyist', brief: 'Implement' }))
+    .rejects.toThrow(/writable integrator/);
+  await expect(swarm.manage({ action: 'add', name: 'copyist', brief: 'Implement', workspace: 'shared' }))
+    .rejects.toThrow('Preset "copies" member "copyist" requires workspace "copy".');
+  await swarm.manage({ action: 'add', name: 'copyist', brief: 'Implement', integrator: 'lead' });
+  park('copyist');
+  expect(board.members.get('copyist')?.cwd).not.toBe(cwd);
+  expect(board.members.get('copyist')?.integrator).toBe('lead');
+
+  await swarm.start('Shared work', 'shared');
+  await expect(swarm.manage({ action: 'add', name: 'sharer', brief: 'Implement', workspace: 'copy', integrator: 'lead' }))
+    .rejects.toThrow('Preset "shared" member "sharer" requires workspace "shared".');
+  await swarm.manage({ action: 'add', name: 'sharer', brief: 'Implement' });
+  park('sharer');
+  expect(board.members.get('sharer')?.cwd).toBe(cwd);
+  expect(board.members.get('sharer')?.integrator).toBeUndefined();
+
+  writeFileSync(join(cwd, '..', 'swarm.json'), JSON.stringify({
+    maxWorkers: 8,
+    presets: {
+      briefed: { members: [{ name: 'writer', brief: 'x'.repeat(500) }] },
+    },
+  }));
+  await swarm.start('Brief work', 'briefed');
+  const tooLong = 'y'.repeat(9200 - 500);
+  await expect(swarm.manage({ action: 'add', name: 'writer', brief: tooLong }))
+    .rejects.toThrow('Public brief with preset "briefed" member brief must be 1–9200 bytes.');
 });

@@ -111,6 +111,30 @@ export interface MemberMentionRow {
 
 const ownMentionRows = new WeakSet<object>();
 
+/** Complete host-shaped unified mention snapshot used when the host returned none. */
+export interface MemberOnlyMentionSnapshot {
+  items: MemberMentionRow[];
+  prefix: string;
+  hasAsyncPending: boolean;
+  query: {
+    trigger: '@';
+    prefix: string;
+    query: string;
+    rawBody: string;
+  };
+  mention: {
+    scopes: readonly { id: string; label: string; icon: string; count?: number }[];
+    typed: string;
+    columns: readonly unknown[];
+    pickerItems: MemberMentionRow['pickerItem'][];
+    order: string[];
+    loading: boolean;
+    query: string;
+    prefix: string;
+    trigger: '@';
+  };
+}
+
 /** One live member as a unified-mention row in the host's people scope. */
 export function memberMentionRow(name: string): MemberMentionRow {
   const row: MemberMentionRow = {
@@ -150,8 +174,20 @@ export function inPlaceMemberMention(lines: readonly string[], cursorLine: numbe
  */
 export function mergeMemberMentions<S extends {
   items: readonly unknown[];
-  query: { query: string };
-  mention: { pickerItems: readonly unknown[]; order: readonly unknown[] };
+  prefix: string;
+  hasAsyncPending: boolean;
+  query: { trigger: '@' | '^' | '#'; prefix: string; query: string; rawBody: string };
+  mention: {
+    scopes: readonly { id: string; label: string; icon: string; count?: number }[];
+    typed: string;
+    columns: readonly unknown[];
+    pickerItems: readonly unknown[];
+    order: readonly unknown[];
+    loading: boolean;
+    query: string;
+    prefix: string;
+    trigger: '@' | '^' | '#';
+  };
 }>(snapshot: S | null, names: readonly string[], token?: string): S | null {
   if (!snapshot || token === undefined) return snapshot;
   const typed = token.toLowerCase();
@@ -171,24 +207,33 @@ export function mergeMemberMentions<S extends {
   } as S;
 }
 
-/** Build a minimal valid unified snapshot for member-only rows when the host returned none. */
-export function memberOnlySnapshot(names: readonly string[], token: string): {
-  items: ReturnType<typeof memberMentionRow>[];
-  prefix: string;
-  query: { query: string };
-  mention: { pickerItems: { id: string; label: string }[]; order: string[] };
-} | null {
+/** Build a complete valid unified snapshot for member-only rows when the host returned none. */
+export function memberOnlySnapshot(names: readonly string[], token: string): MemberOnlyMentionSnapshot | null {
   const fresh = names
     .filter(name => name.toLowerCase().startsWith(token.toLowerCase()))
     .map(memberMentionRow);
   if (!fresh.length) return null;
+  const prefix = `@${token}`;
   return {
     items: fresh,
-    prefix: `@${token}`,
-    query: { query: token },
+    prefix,
+    hasAsyncPending: false,
+    query: {
+      trigger: '@',
+      prefix,
+      query: token,
+      rawBody: token,
+    },
     mention: {
+      scopes: [],
+      typed: token,
+      columns: [],
       pickerItems: fresh.map(row => row.pickerItem),
       order: fresh.map(row => row.pickerItem.id),
+      loading: false,
+      query: token,
+      prefix,
+      trigger: '@',
     },
   };
 }

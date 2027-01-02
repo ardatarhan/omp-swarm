@@ -9,7 +9,7 @@ import { externalTools } from '../src/external.ts';
 
 const lookup = 'mcp__books_lookup';
 const grants = ['publish', lookup, 'swarm', 'record_test_evidence', 'run_check', 'task', 'read', 'host_rpc', 'alias', 'offline'];
-const profile = { extraTools: grants };
+const profile = { extraTools: grants, models: { default: { tools: [lookup, 'publish', 'record_test_evidence', 'run_check', 'read'] } } };
 const member = { name: 'api-rest' };
 
 function fixture() {

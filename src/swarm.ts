@@ -6,7 +6,7 @@ import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { formatPost, memberTokens, memberTurns, observer, teamTokens, teamTurns, type Board, type BoardEvent, type Member, type Narration, type Post, type Stage } from './board.ts';
 import { computeWorkspaceFingerprint, EvidenceError, runCheck as executeCheck, type EvidenceRecord } from './evidence.ts';
 import { canonical } from './claims.ts';
-import { admit, configured, describeLimits, describeRoles, effectiveTeamCaps, loadConfig, minCap, missing, resolvePreset, roleConfig, type MemberSettings, type PresetMember } from './config.ts';
+import { admit, configured, describeLimits, describeRoles, effectiveTeamCaps, loadConfig, minCap, missing, presetMember as matchPresetMember, resolvePreset, roleConfig, type MemberSettings } from './config.ts';
 import { externalTools } from './external.ts';
 import { requireSwarmHost, restrictedTools, workerSettings } from './host.ts';
 import { restore } from './journal.ts';
@@ -25,16 +25,6 @@ function evidenceErrorText(error: unknown, lang: Language, target: string): stri
     `${target} submodule (gitlink) içeriyor; güvenli parmak izi için desteklenmiyor`, `${target} contains submodules (gitlinks), which fingerprinting intentionally does not guess`);
   if (code === 'large-file') return t(lang, `${target} içindeki büyük dosya sınırı aşıldı${suffix}`, `a file in ${target} exceeds the size limit${suffix}`);
   return t(lang, `${target} parmak izi okunamadı${suffix}`, `could not read the fingerprint of ${target}${suffix}`);
-}
-
-function matchPresetMember(members: readonly PresetMember[], name: string, group?: string): PresetMember | undefined {
-  let best: PresetMember | undefined;
-  for (const pm of members) {
-    const matches = (value: string | undefined) =>
-      value !== undefined && (value === pm.name || value.startsWith(`${pm.name}-`));
-    if ((matches(name) || matches(group)) && (!best || pm.name.length > best.name.length)) best = pm;
-  }
-  return best;
 }
 
 export function canFinish(before: number, now: number, dispatch: Board['dispatch'], busy: number, closed: boolean) {
@@ -646,28 +636,48 @@ export class Swarm {
     const admitConfig = activePreset?.maxWorkers !== undefined
       ? { ...config, maxWorkers: Math.min(config.maxWorkers, activePreset.maxWorkers) }
       : config;
-    const batch = admit(admitConfig, this.board.roster, [{ name, count, model }], access);
+    const batch = admit(admitConfig, this.board.roster, [{ name, count, model }], access, activePreset ? this.board.preset : undefined);
+    let effectiveWorkspace = workspace;
+    const presetMembers = batch.workers.map(settings => activePreset ? matchPresetMember(activePreset.members, settings.name, settings.group) : undefined);
+    if (activePreset) {
+      for (const [i, member] of presetMembers.entries()) {
+        if (!member) throw new Error(`Worker @${batch.workers[i].name} is not part of active preset "${this.board.preset}".`);
+        if (member.workspace !== undefined) {
+          if (workspace !== undefined && workspace !== member.workspace) {
+            throw new Error(`Preset "${this.board.preset}" member "${member.name}" requires workspace "${member.workspace}".`);
+          }
+          if (effectiveWorkspace !== undefined && effectiveWorkspace !== member.workspace) {
+            throw new Error(`Preset "${this.board.preset}" requires separate batches for shared and copy members.`);
+          }
+          effectiveWorkspace = member.workspace;
+        }
+      }
+    }
     const goal = this.goalVersion;
-    if (workspace === 'copy') {
+    if (effectiveWorkspace === 'copy') {
       if (!integrator || !await this.writable(this.member(integrator), this.pi.getActiveTools())) {
         throw new Error('Name a live writable integrator for each copy.');
       }
     } else if (integrator) throw new Error('Only a working copy needs an integrator.');
     const history = fork ? this.fork(fork) : undefined;
-    const workers = batch.workers.map(settings => {
-      const m = this.makeMember(settings.name, brief, settings);
+    const workers = batch.workers.map((settings, index) => {
+      const prescribed = presetMembers[index];
+      const assignment = prescribed?.brief ? `${prescribed.brief}\n\n${brief}` : brief;
+      if (Buffer.byteLength(assignment) > 9200) {
+        throw new Error(`Public brief with preset "${this.board.preset}" member brief must be 1–9200 bytes.`);
+      }
+      const m = this.makeMember(settings.name, assignment, settings);
       m.paths = paths;
       m.readOnly = readOnly;
       m.integrator = integrator;
       m.fork = fork;
-      const presetMember = activePreset ? matchPresetMember(activePreset.members, m.name, m.group) : undefined;
-      if (presetMember) {
-        if (presetMember.readOnly) m.readOnly = true;
-        const maxTokens = minCap(m.maxTokens, presetMember.maxTokens);
+      if (prescribed) {
+        if (prescribed.readOnly) m.readOnly = true;
+        const maxTokens = minCap(m.maxTokens, prescribed.maxTokens);
         if (maxTokens !== undefined) m.maxTokens = maxTokens;
-        const maxTurns = minCap(m.maxTurns, presetMember.maxTurns);
+        const maxTurns = minCap(m.maxTurns, prescribed.maxTurns);
         if (maxTurns !== undefined) m.maxTurns = maxTurns;
-        if (presetMember.paths?.length && !m.paths) m.paths = [...presetMember.paths];
+        if (prescribed.paths?.length && !m.paths) m.paths = [...prescribed.paths];
       }
       return m;
     });
@@ -677,7 +687,7 @@ export class Swarm {
       for (const extra of externalTools(this.pi, this.ctx, m, !writer, config.extraTools)) tools.push(extra.name);
       return missing(m, { tools, skills: access.skills });
     });
-    const scope = workspace === 'copy' ? this.copyScope : undefined;
+    const scope = effectiveWorkspace === 'copy' ? this.copyScope : undefined;
     const copies: string[] = [];
     const check = () => {
       this.assertActive();
@@ -694,7 +704,7 @@ export class Swarm {
           check();
         }
         // Validate all paths before publishing any worker. Pool resolves them again at execution.
-        if (m.paths && (workspace === 'copy' || m === workers[0])) {
+        if (m.paths && (effectiveWorkspace === 'copy' || m === workers[0])) {
           for (const path of m.paths) await canonical(m.cwd, path);
         }
       }
@@ -717,7 +727,7 @@ export class Swarm {
     for (const [i, m] of workers.entries()) {
       this.hubWork(m.name);
       // Mentions in the brief describe handoffs; do not dispatch them as additional work.
-      const { post, warnings } = this.board.post(coordinator, `@${m.name} ${brief}`, undefined, 'brief');
+      const { post, warnings } = this.board.post(coordinator, `@${m.name} ${m.brief}`, undefined, 'brief');
       this.pool.send(m, { kind: 'public', post });
       lines.push(`Brief #${post.id} @${m.name}`, ...warnings, ...unavailable[i]);
     }

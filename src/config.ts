@@ -176,9 +176,13 @@ function restrict(profile: RoleConfig, project: RoleConfig): RoleConfig {
     role.model = typeof project.model === "string" && allowed.length ? project.model : allowed;
   }
   for (const key of ["tools", "skills"] as const) {
-    if (profile[key] !== undefined) role[key] = narrow(profile[key], project[key]);
+    if (profile[key] === undefined && project[key] !== undefined) role[key] = [];
+    else if (profile[key] !== undefined) role[key] = narrow(profile[key], project[key]);
   }
-  if (profile.codemode === false) role.codemode = false;
+  if (profile.codemode !== true) {
+    role.codemode = project.codemode === true ? false : profile.codemode;
+    if (role.codemode === undefined) delete role.codemode;
+  }
   const maxTokens = minCap(profile.maxTokens, project.maxTokens);
   if (maxTokens !== undefined) role.maxTokens = maxTokens;
   else delete role.maxTokens;
@@ -186,6 +190,60 @@ function restrict(profile: RoleConfig, project: RoleConfig): RoleConfig {
   if (maxTurns !== undefined) role.maxTurns = maxTurns;
   else delete role.maxTurns;
   return role;
+}
+
+function intersectStrings(ceiling: string[], requested: string[]): string[] {
+  const allowed = new Set(requested);
+  return [...new Set(ceiling)].filter(value => allowed.has(value));
+}
+
+function narrowPreset(name: string, profile: PresetConfig, project: PresetConfig): PresetConfig {
+  const members = profile.members
+    .filter(member => project.members.some(candidate => candidate.name === member.name))
+    .map(member => {
+      const local = project.members.find(candidate => candidate.name === member.name)!;
+      const narrowed: PresetMember = { ...member };
+      if (member.count !== undefined) {
+        narrowed.count = minCap(member.count, local.count);
+      }
+      if (local.readOnly) narrowed.readOnly = true;
+      if (member.paths !== undefined && local.paths !== undefined) {
+        const paths = intersectStrings(member.paths, local.paths);
+        if (!paths.length) throw new Error(`Invalid .omp/swarm.json: preset "${name}" member "${member.name}" paths do not intersect profile`);
+        narrowed.paths = paths;
+      } else if (member.paths === undefined && local.paths !== undefined) {
+        narrowed.paths = [...local.paths];
+      }
+      if (member.workspace !== undefined) {
+        if (local.workspace !== undefined && local.workspace !== member.workspace) {
+          throw new Error(`Invalid .omp/swarm.json: preset "${name}" member "${member.name}" cannot change workspace`);
+        }
+      } else if (local.workspace !== undefined) {
+        narrowed.workspace = local.workspace;
+      }
+      const maxTokens = minCap(member.maxTokens, local.maxTokens);
+      if (maxTokens !== undefined) narrowed.maxTokens = maxTokens;
+      const maxTurns = minCap(member.maxTurns, local.maxTurns);
+      if (maxTurns !== undefined) narrowed.maxTurns = maxTurns;
+      if (member.brief === undefined && local.brief !== undefined) narrowed.brief = local.brief;
+      return narrowed;
+    });
+  if (!members.length) {
+    throw new Error(`Invalid .omp/swarm.json: preset "${name}" has no members shared with profile preset`);
+  }
+  const result: PresetConfig = { ...profile, members };
+  if (profile.description === undefined && project.description !== undefined) result.description = project.description;
+  const maxWorkers = minCap(profile.maxWorkers, project.maxWorkers);
+  if (maxWorkers !== undefined) result.maxWorkers = maxWorkers;
+  const maxTokens = minCap(profile.maxTokens, project.maxTokens);
+  if (maxTokens !== undefined) result.maxTokens = maxTokens;
+  const maxTurns = minCap(profile.maxTurns, project.maxTurns);
+  if (maxTurns !== undefined) result.maxTurns = maxTurns;
+  if (profile.checks !== undefined) {
+    const ceiling = [...new Set(profile.checks)];
+    result.checks = project.checks === undefined ? ceiling : intersectStrings(ceiling, project.checks);
+  }
+  return result;
 }
 
 function merge(profile: SwarmFile, project: SwarmFile): SwarmConfig {
@@ -203,25 +261,30 @@ function merge(profile: SwarmFile, project: SwarmFile): SwarmConfig {
   }));
   const ceiling = list(profile.compaction?.model);
   const requested = list(project.compaction?.model);
-  const checks = Object.fromEntries(
-    Object.entries({ ...(profile.checks ?? {}), ...(project.checks ?? {}) }).map(([key, argv]) => [key, [...argv]]),
+  const checks: Record<string, string[]> = Object.fromEntries(
+    Object.entries(profile.checks ?? {}).map(([key, argv]) => [key, [...argv]]),
   );
-  if (Object.keys(checks).length > 16) {
-    throw new Error("Invalid swarm.json: checks at most 16 checks across profile and project");
+  for (const [key, argv] of Object.entries(project.checks ?? {})) {
+    if (Object.hasOwn(checks, key)) continue;
+    if (Object.keys(checks).length >= 16) {
+      throw new Error("Invalid swarm.json: checks at most 16 checks across profile and project");
+    }
+    checks[key] = [...argv];
   }
   const presets: Record<string, PresetConfig> = Object.fromEntries(
-    Object.entries({ ...(profile.presets ?? {}), ...(project.presets ?? {}) }).map(([key, value]) => [key, {
-      ...value,
-      ...(value.checks ? { checks: [...value.checks] } : {}),
-      members: value.members.map(member => ({
-        ...member,
-        ...(member.paths ? { paths: [...member.paths] } : {}),
-      })),
-    }]),
+    Object.entries(profile.presets ?? {}).map(([key, value]) => {
+      const copy: PresetConfig = {
+        ...value,
+        ...(value.checks ? { checks: [...value.checks] } : {}),
+        members: value.members.map(member => ({
+          ...member,
+          ...(member.paths ? { paths: [...member.paths] } : {}),
+        })),
+      };
+      const local = project.presets && Object.hasOwn(project.presets, key) ? project.presets[key] : undefined;
+      return [key, local ? narrowPreset(key, copy, local) : copy];
+    }),
   );
-  if (Object.keys(presets).length > 16) {
-    throw new Error("Invalid swarm.json: presets at most 16 presets across profile and project");
-  }
   const maxTokens = minCap(profile.maxTokens, project.maxTokens);
   const maxTurns = minCap(profile.maxTurns, project.maxTurns);
   const config: SwarmConfig = {
@@ -431,6 +494,16 @@ export function effectiveTeamCaps(config: SwarmConfig, presetName?: string): { m
   };
 }
 
+export function presetMember(members: readonly PresetMember[], name: string, group?: string): PresetMember | undefined {
+  let best: PresetMember | undefined;
+  for (const member of members) {
+    const matches = (value: string | undefined) =>
+      value !== undefined && (value === member.name || value.startsWith(`${member.name}-`));
+    if ((matches(name) || matches(group)) && (!best || member.name.length > best.name.length)) best = member;
+  }
+  return best;
+}
+
 export function resolvePreset(config: SwarmConfig, name: string): ResolvedPreset {
   if (!Object.hasOwn(config.presets, name)) {
     const available = Object.keys(config.presets);
@@ -495,7 +568,7 @@ export function resolvePreset(config: SwarmConfig, name: string): ResolvedPreset
 }
 
 /** Plan the complete batch, including the first monitor, without starting or mutating any member. */
-export function admit(config: SwarmConfig, roster: readonly Existing[], requests: readonly Request[], access: AdmissionAccess): {
+export function admit(config: SwarmConfig, roster: readonly Existing[], requests: readonly Request[], access: AdmissionAccess, presetName?: string): {
   workers: Assignment[]; monitor?: Assignment;
 } {
   const used = new Set<string>();
@@ -527,8 +600,33 @@ export function admit(config: SwarmConfig, roster: readonly Existing[], requests
       batch.push({ name: member, group: name, model });
     }
   }
+  const preset = presetName !== undefined ? resolvePreset(config, presetName) : undefined;
+  if (preset && presetName !== undefined) {
+    const additions = batch.map(member => ({ ...member, member: presetMember(preset.members, member.name, member.group) }));
+    const unmatched = additions.find(item => !item.member);
+    if (unmatched) throw new Error(`Worker @${unmatched.name} is not part of active preset "${presetName}".`);
+    const counts = new Map<string, number>();
+    for (const member of roster) {
+      if (member.state === "killed" || !worker(member.name)) continue;
+      const matched = presetMember(preset.members, member.name, member.group);
+      if (matched) counts.set(matched.name, (counts.get(matched.name) ?? 0) + 1);
+    }
+    for (const item of additions) {
+      const name = item.member!.name;
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+      if (counts.get(name)! > (item.member!.count ?? 1)) {
+        throw new Error(`Preset "${presetName}" allows at most ${item.member!.count ?? 1} worker(s) for member "${name}"`);
+      }
+    }
+  }
   const full = limitReached(config, live, batch.map(member => member.name));
   if (full) throw new Error(full);
+  if (preset) {
+    const modes = new Set(batch.map(member => presetMember(preset.members, member.name, member.group)?.workspace ?? "shared"));
+    if (modes.has("copy") && modes.has("shared")) {
+      throw new Error(`Preset "${presetName}" requires separate batches for shared and copy members.`);
+    }
+  }
   for (const id of config.compactionModels) {
     if (!access.models.includes(id)) throw new Error(`swarm.json compaction model unavailable: ${id}`);
   }

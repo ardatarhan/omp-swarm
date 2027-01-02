@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterAll, expect, test } from 'bun:test';
 import {
   addresseeStatus, addresseeVerdict, address, applyMemberName, completions,
-  liveRecipients, memberNameItems, memberToken, parse, toolDelta,
+  liveRecipients, memberMentionRow, memberNameItems, memberOnlySnapshot, memberToken, parse, toolDelta,
 } from '../src/commands.ts';
 import { resolveLanguage } from '../src/language.ts';
 import { wrapAutocompleteProvider } from '../src/composer.ts';
@@ -69,8 +69,11 @@ test('unified mention snapshots gain member rows after host rows, in items and p
   expect(merged.items).toHaveLength(2);
 });
 
-test('a null host snapshot still yields member rows', () => {
-  const { base } = baseProvider({ trySyncMentionCompletion: () => null });
+test('a null host snapshot still yields member rows', async () => {
+  const { base } = baseProvider({
+    trySyncMentionCompletion: () => null,
+    getMentionSuggestions: () => Promise.resolve(null),
+  });
   const wrapped = wrapAutocompleteProvider(base, names);
   const merged = wrapped.trySyncMentionCompletion?.(['@co'], 0, 3) as {
     items: { value: string }[];
@@ -78,9 +81,111 @@ test('a null host snapshot still yields member rows', () => {
   };
   expect(merged?.items.map((item: { value: string }) => item.value)).toEqual(['coder']);
   expect(merged.mention.order).toEqual(['omp-swarm:coder']);
+  const asyncMerged = await wrapped.getMentionSuggestions?.(['@co'], 0, 3) as typeof merged;
+  expect(asyncMerged?.items.map((item: { value: string }) => item.value)).toEqual(['coder']);
+  expect(asyncMerged?.mention.order).toEqual(['omp-swarm:coder']);
   // No candidate matches the token: the popup stays empty rather than listing everyone.
   const nothing = wrapped.trySyncMentionCompletion?.(['@zz'], 0, 3);
   expect(nothing).toBeNull();
+});
+
+test('member-only snapshots cover the full unified mention snapshot shape', () => {
+  expect(memberOnlySnapshot(['coder', 'monitor'], 'co')).toEqual({
+    items: [memberMentionRow('coder')],
+    prefix: '@co',
+    hasAsyncPending: false,
+    query: { trigger: '@', prefix: '@co', query: 'co', rawBody: 'co' },
+    mention: {
+      scopes: [],
+      typed: 'co',
+      columns: [],
+      pickerItems: [{ id: 'omp-swarm:coder', label: '@coder' }],
+      order: ['omp-swarm:coder'],
+      loading: false,
+      query: 'co',
+      prefix: '@co',
+      trigger: '@',
+    },
+  });
+  expect(memberOnlySnapshot(['coder'], 'zz')).toBeNull();
+  // Bare `@`: empty typed query and one-character prefix, with every field the composer reads.
+  const bare = memberOnlySnapshot(['coder'], '');
+  expect(bare?.query).toEqual({ trigger: '@', prefix: '@', query: '', rawBody: '' });
+  expect(bare?.mention).toMatchObject({
+    scopes: [], typed: '', columns: [], loading: false, query: '', prefix: '@', trigger: '@',
+  });
+});
+
+test('merging member rows preserves host snapshot fields and palette metadata', () => {
+  const columns = [{ id: 'meta', format: 'dim', priority: 1, min: 4 }];
+  const scopes = [{ id: 'files', label: 'Files', icon: 'file', count: 2 }];
+  const { hostRow } = baseProvider();
+  const hostSnapshot = {
+    items: [hostRow],
+    prefix: '@co',
+    hasAsyncPending: true,
+    query: { trigger: '@', prefix: '@co', query: 'co', rawBody: 'co', syntaxLock: 'files' },
+    mention: {
+      scopes, scope: 'files', typed: 'co', columns,
+      pickerItems: [hostRow.pickerItem], order: [hostRow.pickerItem.id],
+      loading: true, query: 'co', prefix: '@co', trigger: '@',
+    },
+  };
+  const { base } = baseProvider({ trySyncMentionCompletion: () => hostSnapshot });
+  const wrapped = wrapAutocompleteProvider(base, names);
+  const merged = wrapped.trySyncMentionCompletion?.(['@co'], 0, 3) as typeof hostSnapshot;
+  expect(merged.hasAsyncPending).toBe(true);
+  expect(merged.query).toEqual(hostSnapshot.query);
+  expect(merged.mention.scopes).toBe(scopes);
+  expect(merged.mention.scope).toBe('files');
+  expect(merged.mention.typed).toBe('co');
+  expect(merged.mention.columns).toBe(columns);
+  expect(merged.mention.loading).toBe(true);
+  expect(merged.mention.query).toBe('co');
+  expect(merged.mention.prefix).toBe('@co');
+  expect(merged.mention.trigger).toBe('@');
+  expect(merged.items.map(item => item.value)).toEqual(['code/', 'coder']);
+  expect(merged.mention.order).toEqual(['host:code', 'omp-swarm:coder']);
+});
+
+test('plain @ completion replaces only the token before the caret and keeps trailing text', () => {
+  const { base, calls } = baseProvider();
+  const wrapped = wrapAutocompleteProvider(base, names);
+  const item = { value: 'coder', label: '@coder', icon: '@' };
+  expect(wrapped.applyCompletion?.(['@co x'], 0, 3, item, '@co')).toEqual({
+    lines: ['@coder  x'], cursorLine: 0, cursorCol: 7,
+  });
+  expect(wrapped.applyCompletion?.(['@co x'], 0, 2, item, '@c')).toEqual({
+    lines: ['@coder o x'], cursorLine: 0, cursorCol: 7,
+  });
+  // Caret past the end of the first line is not an in-place mention: defer to the host.
+  expect(wrapped.applyCompletion?.(['@co'], 0, 4, item, '@co')).toEqual({
+    lines: ['@co'], cursorLine: 0, cursorCol: 4,
+  });
+  // An `@` icon row that is not one of our live members also defers to the host.
+  expect(wrapped.applyCompletion?.(['@co'], 0, 3, { value: 'codex', label: 'codex', icon: '@' }, '@co')).toEqual({
+    lines: ['@co'], cursorLine: 0, cursorCol: 3,
+  });
+  expect(calls).toEqual(['plain:coder', 'plain:codex']);
+});
+
+test('plain @ suggestions follow the token before the caret and ignore trailing text', async () => {
+  const calls: string[] = [];
+  const { base } = baseProvider({
+    getSuggestions: (lines: string[], _line: number, col: number) => {
+      calls.push(`base:${col}`);
+      return Promise.resolve({ items: [{ value: 'codex', label: 'codex', icon: 'file' }], prefix: lines[0]?.slice(0, col) ?? '' });
+    },
+  });
+  const wrapped = wrapAutocompleteProvider(base, names);
+  const mid = await wrapped.getSuggestions(['@co x'], 0, 2);
+  expect(mid?.items.map(item => item.value)).toEqual(['codex', 'coder']);
+  expect(mid?.prefix).toBe('@c');
+  // Caret at the end of a token that already has body text is not in-place: base only.
+  const body = await wrapped.getSuggestions(['@co x'], 0, 4);
+  expect(body?.items.map(item => item.value)).toEqual(['codex']);
+  expect(body?.prefix).toBe('@co ');
+  expect(calls).toEqual(['base:2', 'base:4']);
 });
 
 test('member mention rows apply as `@name `; host rows go back to base', () => {
