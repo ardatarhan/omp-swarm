@@ -28,7 +28,7 @@ Swarm uses your OMP models, credentials, sessions, and Agent Hub. No extra API k
 With [Oh My Pi](https://omp.sh/) **19.8.14+** (`19.x`, tested on **19.9.1**) and [Bun](https://bun.sh/) **1.5** installed, run this once in your shell:
 
 ```sh
-omp plugin install "github:ardatarhan/omp-swarm#v0.2.0"
+omp plugin install "github:ardatarhan/omp-swarm#v0.2.1"
 ```
 
 Start `omp` in your project or run `/reload-plugins` in an existing session. Try `/swarm config` first — it does not call a model. Then choose a model with `/model` and give your team a goal:
@@ -47,7 +47,7 @@ The package name is **`@ardatarhan/omp-swarm`**. The unscoped npm package `omp-s
 Choose this **instead of** the standard install for approved extension and MCP tools, ordered summaries, large checkpoints, Codemode with protected values, and native mouse-wheel input. You'll need OMP 19.9.1, Bun 1.5, `patch` and `npx` on macOS or Linux. If you installed the standard plugin first, run `omp plugin uninstall @ardatarhan/omp-swarm` before switching.
 
 ```sh
-npx --yes --package=https://github.com/ardatarhan/omp-swarm/releases/download/v0.2.0/ardatarhan-omp-swarm-0.2.0.tgz omp-swarm-setup
+npx --yes --package=https://github.com/ardatarhan/omp-swarm/releases/download/v0.2.1/ardatarhan-omp-swarm-0.2.1.tgz omp-swarm-setup
 ```
 
 Add `~/.local/bin` to your `PATH` if needed, then run `omp-swarm` in your project. The installer links the plugin and stages a private runtime under `~/.local/share/omp-swarm/`. It does not patch your original `omp` executable, copy credentials, or change your keymap. Both commands use the same OMP profile. To go back, use `omp` and remove the managed `~/.local/bin/omp-swarm` symlink. Uninstall the plugin separately if you no longer want Swarm.

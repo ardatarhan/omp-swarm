@@ -1,6 +1,6 @@
 {
   "name": "@ardatarhan/omp-swarm",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Coordinate coding agents in Oh My Pi with a shared terminal board, per-worker permissions and a local web dashboard.",
   "homepage": "https://ardatarhan.github.io/omp-swarm/",
   "repository": {
